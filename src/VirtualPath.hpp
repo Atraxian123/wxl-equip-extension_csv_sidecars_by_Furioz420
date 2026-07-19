@@ -24,7 +24,7 @@ namespace wxl::scripts::equipextension
     /**
      * @brief Builds the virtual .mdx key for a collection M2 into out[outSz].
      *
-     * Format: <stem>_wxl_<sorted_geosets>_tex_<texbasename>_cmo<HEX>.mdx
+     * Format: <stem>_wxl_<sorted_geosets>_tex_<texbasename>[_grp<HEX>]_cmo<HEX>.mdx
      * geoIds are sorted ascending internally; caller need not sort them.
      * @param out         destination buffer
      * @param outSz       destination buffer size in bytes
@@ -33,12 +33,15 @@ namespace wxl::scripts::equipextension
      * @param geoIds      geoset IDs included in the filter (unsorted)
      * @param geoCount    number of IDs
      * @param texPath     full BLP path for the texture slot (may be empty)
+     * @param variantKey  optional logical-model discriminator for entries that must not share cache keys
      * @return number of characters written (excluding null), or 0 on truncation
      */
     size_t VPathBuildKey(char* out, size_t outSz, void* cmo,
                          const char* realMdxPath,
                          const uint16_t* geoIds, uint32_t geoCount,
-                         const char* texPath);
+                         const char* texPath,
+                         uint32_t variantKey = 0,
+                         const char* materialPatchSpec = nullptr);
 
     /**
      * @brief Ensures the virtual .mdx and .skin bytes are in the client serve table.
@@ -51,10 +54,13 @@ namespace wxl::scripts::equipextension
      * @param geoIds      geoset IDs (unsorted)
      * @param geoCount    number of IDs
      * @param texPath     full BLP path for the texture slot (may be empty)
+     * @param variantKey  optional logical-model discriminator for entries that must not share cache keys
      */
-    void VPathPopulate(void* cmo, const char* realMdxPath,
+    bool VPathPopulate(void* cmo, const char* realMdxPath,
                        const uint16_t* geoIds, uint32_t geoCount,
-                       const char* texPath);
+                       const char* texPath,
+                       uint32_t variantKey = 0,
+                       const char* materialPatchSpec = nullptr);
 
     /**
      * @brief Removes all virtual table entries owned by cmo.
@@ -63,4 +69,24 @@ namespace wxl::scripts::equipextension
      * @param cmo  CharModelObject pointer to evict
      */
     void VPathEvictCmo(void* cmo);
+
+    /**
+     * @brief Registers a material-patched version of a model under its REAL (unmangled) archive
+     *        path, so every future load of that exact path -- from any character, any client,
+     *        any owner -- is transparently served the patched bytes.
+     *
+     * Unlike VPathPopulate, this is NOT scoped to a cmo and NOT keyed by a mangled "_wxl_" name.
+     * It is intended for cases where a material patch should be visually identical for everyone
+     * who ever loads that model (e.g. a weapon's extra glow/emissive layers, which are a property
+     * of the model file itself, not of the wearer). There is no per-cmo eviction for these entries:
+     * once registered, the override stays for the life of the process.
+     *
+     * Only registers a plain material/texture patch (no geoset filter, no texture-slot override) --
+     * callers that also need those should still go through VPathPopulate on a per-attach basis.
+     *
+     * @param realMdxPath        real archive path of the .mdx (as ItemDisplayInfo/sidecar would give it)
+     * @param materialPatchSpec  batch-scoped material texture patch spec (see BuildMaterialPatchSpec)
+     * @return true if the override was registered (or was already registered for this path)
+     */
+    bool VPathPopulateGlobal(const char* realMdxPath, const char* materialPatchSpec);
 }

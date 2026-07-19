@@ -30,5 +30,6 @@ namespace wxl::scripts::equipextension
         void OnM2SkinFinalize(const wxl::events::M2SkinFinalizeArgs& a);
         void OnM2PerFrameUpdate(const wxl::events::M2PerFrameUpdateArgs& a);
         void OnBuildBonePalette(const wxl::events::BuildBonePaletteArgs& a);
+		void OnWeaponVisualChange(const wxl::events::WeaponVisualChangeArgs& a);	//ATRAXIAN
     };
 }
