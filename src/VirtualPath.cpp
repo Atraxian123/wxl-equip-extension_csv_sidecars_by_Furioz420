@@ -813,6 +813,13 @@ namespace wxl::scripts::equipextension
                     out = git->second;
                     return true;
                 }
+                // Diagnostic only: a miss here previously produced no log output at all, making it
+                // impossible to tell "client never requested this path" apart from "requested it but
+                // the normalized form didn't match what was registered". Only logs for weapon paths
+                // specifically to avoid flooding the log with every unrelated model load.
+                if (std::strstr(norm, "weapon"))
+                    VPathLog("  VirtualProvide(global): MISS '%s' (normalized '%s'), table has %zu entries",
+                             name, norm, g_globalOverrides.size());
             }
 
             if (!std::strstr(name, "_wxl_")) return false;
@@ -925,10 +932,12 @@ namespace wxl::scripts::equipextension
         g_cmoVPaths.erase(it);
     }
 
-    bool VPathPopulateGlobal(const char* realMdxPath, const char* materialPatchSpec)
+    bool VPathPopulateGlobal(const char* realMdxPath, const char* texPath, const char* materialPatchSpec)
     {
         if (!realMdxPath || !*realMdxPath) return false;
-        if (!materialPatchSpec || !*materialPatchSpec) return false;
+        const bool hasTexPath = texPath && *texPath;
+        const bool hasMatSpec = materialPatchSpec && *materialPatchSpec;
+        if (!hasTexPath && !hasMatSpec) return false;
 
         // Normalise to the same lowercase/.m2 form the host uses for real file I/O, and use that
         // same string as the table key -- VirtualProvide normalises the incoming request the same
@@ -936,7 +945,9 @@ namespace wxl::scripts::equipextension
         char normPath[264];
         NormalizeRealPath(normPath, sizeof(normPath), realMdxPath);
 
-        if (g_globalOverrides.count(normPath)) return true; // already patched this session
+        // First (texPath, materialPatchSpec) registered for this path wins for the rest of the
+        // session -- see the doc comment on this function in VirtualPath.hpp.
+        if (g_globalOverrides.count(normPath)) return true;
 
         std::vector<uint8_t> mdxBytes;
         if (!ReadGameFile(normPath, mdxBytes))
@@ -945,23 +956,35 @@ namespace wxl::scripts::equipextension
             return false;
         }
 
+        // Same texture-baking steps VPathPopulate applies for a freshly-attached model: promote
+        // WEAPON_BLADE/OBJECT_SKIN replaceable texture slots to HARDCODED, then write texPath as
+        // the hardcoded string those slots now point at. Both are plain byte patches on mdxBytes
+        // only (no skin/geoset involvement), so they're just as valid to apply globally here as
+        // per-cmo in VPathPopulate -- the model's own texture-unit table doesn't know or care
+        // whether the caller is a per-wearer virtual model or a shared global one.
+        if (hasTexPath)
+        {
+            PatchReplaceableTextureTypes(mdxBytes, texPath);
+            PatchHardcodedModelTextures(mdxBytes, texPath);
+        }
+
         char rSkin[264];
         RealSkinPath(rSkin, sizeof(rSkin), normPath);
         std::vector<uint8_t> skinBytes;
         ReadGameFile(rSkin, skinBytes); // skin may be absent for some models; that is OK
 
-        if (skinBytes.empty())
-        {
-            VPathLog("  VPathPopulateGlobal: no skin for '%s', nothing to patch", normPath);
-            return false;
-        }
+        if (hasMatSpec && !skinBytes.empty())
+            PatchTargetedMaterialTextures(mdxBytes, skinBytes, materialPatchSpec);
+        else if (hasMatSpec)
+            VPathLog("  VPathPopulateGlobal: no skin for '%s', materialPatchSpec skipped", normPath);
 
-        PatchTargetedMaterialTextures(mdxBytes, skinBytes, materialPatchSpec);
-        VPathLog("  VPathPopulateGlobal: '%s' -> mdx=%zu skin=%zu bytes (spec='%s')",
-                 normPath, mdxBytes.size(), skinBytes.size(), materialPatchSpec);
+        VPathLog("  VPathPopulateGlobal: '%s' -> mdx=%zu skin=%zu bytes (tex='%s' spec='%s')",
+                 normPath, mdxBytes.size(), skinBytes.size(),
+                 hasTexPath ? texPath : "", hasMatSpec ? materialPatchSpec : "");
 
         g_globalOverrides.emplace(normPath, std::move(mdxBytes));
-        g_globalOverrides.emplace(rSkin,    std::move(skinBytes));
+        if (!skinBytes.empty())
+            g_globalOverrides.emplace(rSkin, std::move(skinBytes));
         return true;
     }
 }

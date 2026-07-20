@@ -71,22 +71,31 @@ namespace wxl::scripts::equipextension
     void VPathEvictCmo(void* cmo);
 
     /**
-     * @brief Registers a material-patched version of a model under its REAL (unmangled) archive
-     *        path, so every future load of that exact path -- from any character, any client,
-     *        any owner -- is transparently served the patched bytes.
+     * @brief Registers a texture/material-patched version of a model under its REAL (unmangled)
+     *        archive path, so every future load of that exact path -- from any character, any
+     *        client, any owner -- is transparently served the patched bytes.
      *
      * Unlike VPathPopulate, this is NOT scoped to a cmo and NOT keyed by a mangled "_wxl_" name.
-     * It is intended for cases where a material patch should be visually identical for everyone
-     * who ever loads that model (e.g. a weapon's extra glow/emissive layers, which are a property
-     * of the model file itself, not of the wearer). There is no per-cmo eviction for these entries:
-     * once registered, the override stays for the life of the process.
+     * It is intended for cases where a patch should be visually identical for everyone who ever
+     * loads that model, because the patch is a property of the model file itself, not of the
+     * wearer -- e.g. a weapon's base ModelTexture_1/2 (vanilla only auto-binds that natively for
+     * Head/Shoulder; everywhere else, including weapons, something has to bake or bind it) and/or
+     * a weapon's extra glow/emissive layers. There is no per-cmo eviction for these entries: once
+     * registered, the override stays for the life of the process, and the first (texPath,
+     * materialPatchSpec) pair registered for a given path wins for the rest of the session --
+     * later calls for the same path with different arguments are no-ops (see g_globalOverrides).
      *
-     * Only registers a plain material/texture patch (no geoset filter, no texture-slot override) --
-     * callers that also need those should still go through VPathPopulate on a per-attach basis.
+     * No geoset filter, no per-batch texture-slot override -- callers that need those should still
+     * go through VPathPopulate on a per-attach basis.
      *
      * @param realMdxPath        real archive path of the .mdx (as ItemDisplayInfo/sidecar would give it)
-     * @param materialPatchSpec  batch-scoped material texture patch spec (see BuildMaterialPatchSpec)
+     * @param texPath            full BLP path to bake into the model's replaceable/hardcoded texture
+     *                           slots (WEAPON_BLADE / OBJECT_SKIN promoted to hardcoded, same as
+     *                           VPathPopulate's PatchReplaceableTextureTypes+PatchHardcodedModelTextures
+     *                           step) -- pass nullptr/empty to skip this and only apply materialPatchSpec
+     * @param materialPatchSpec  batch-scoped material texture patch spec (see BuildMaterialPatchSpec) --
+     *                           pass nullptr/empty to skip this and only bake texPath
      * @return true if the override was registered (or was already registered for this path)
      */
-    bool VPathPopulateGlobal(const char* realMdxPath, const char* materialPatchSpec);
+    bool VPathPopulateGlobal(const char* realMdxPath, const char* texPath, const char* materialPatchSpec);
 }

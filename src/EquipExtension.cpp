@@ -21,6 +21,7 @@
 #include "game/Binding.hpp"
 #include "game/io/Io.hpp"
 #include "game/m2/M2.hpp"
+#include "game/unit/Unit.hpp"
 #include "offsets/engine/Io.hpp"
 #include "offsets/game/DB2.hpp"
 #include "offsets/game/M2.hpp"
@@ -34,6 +35,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
+#include <array>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -118,6 +120,28 @@ namespace wxl::scripts::equipextension
         bool        cloneBbpLogDone  = false; // suppress duplicate-ModelFrame fallback noise
     };
 
+    // ─── Weapon attachment scaffold ─────────────────────────────────────────────
+    //
+    // Weapons have no wrapper 'cmo' (see OnItemSlotChange / hkSlotDispatch) -- OnWeaponVisualChange
+    // hands us unit->model, which is already equal to cmo->sceneNode ('subObj' in the armor path,
+    // confirmed by direct comparison against a live OnItemSlotChange hit on the same character).
+    // So this map is keyed by subObj directly, one step ahead of g_attached's cmo key, and its
+    // matching logic (see the OnM2PerFrameUpdate-equivalent sweep, still TODO) compares subObj
+    // against renderCtx directly -- no cmo->sceneNode indirection needed, we already start there.
+    struct WeaponAttachEntry
+    {
+        uint32_t slot      = static_cast<uint32_t>(-1); // 0=mainhand, 1=offhand, 2=ranged
+        uint32_t itemEntry = 0;                          // raw item entry id (0 = slot empty)
+        void*    subObj    = nullptr;                    // == unit->model; stamped at last update
+        void*    owner28   = nullptr;                    // *(subObj + kOffSceneNodeOwner); "real CMO"
+        void*    renderCtx = nullptr;                     // TODO: set once a real model path is loaded
+    };
+
+    // subObj (== unit->model) -> weapon attach state for that character/unit.
+    // std::array, not a raw C-array: unordered_map's value type needs to be movable/assignable
+    // for operator[]/insert, which a raw T[3] is not.
+    static std::unordered_map<void*, std::array<WeaponAttachEntry, 3>> g_weaponAttached; // [0]=main [1]=off [2]=ranged
+
     // ─── File-scope state ─────────────────────────────────────────────────────────
 
     // cmo (CharModelObject*) → attached M2 entries for that character
@@ -126,6 +150,14 @@ namespace wxl::scripts::equipextension
     static bool g_sidecarLoaded = false;
     static std::unordered_map<uint32_t, std::vector<SidecarModelEntry>> g_sidecarModels;
     static std::unordered_map<uint32_t, std::vector<SidecarMaterialEntry>> g_sidecarMaterials;
+
+    // Optional itemEntry -> ItemDisplayInfo displayId override table, loaded from
+    // WXLItemEntryDisplay.csv. Exists because the client's own in-memory Item.dbc storage layout
+    // (db2::item) is NOT reliably parseable from outside the client (see LookupItemDisplayId) --
+    // this table lets a mapper supply known-correct entry->displayId pairs directly (e.g. pulled
+    // from their own item database/SQL dump) instead of depending on that guesswork. Checked first;
+    // the raw-memory lookup is only a fallback for entries not listed here.
+    static std::unordered_map<uint32_t, uint32_t> g_sidecarItemDisplay;
 
     // Set to the cmo being processed in RebuildAllModels Phase1. OnM2SkinFinalize uses
     // this to apply the filter during a synchronous load that fires kFinalizeSkin inside
@@ -414,9 +446,9 @@ namespace wxl::scripts::equipextension
             uint32_t charLutN = *reinterpret_cast<uint32_t*>(charHdr + m2::kOffHdrBoneIdxLutCount);
             int16_t* charLut  = *reinterpret_cast<int16_t**>(charHdr + m2::kOffHdrBoneIdxLutPtr);
 
-//            EquipLog("  BuildBoneRemap: collN=%u charN=%u collBase=%p charBase=%p charLut=%p",
-//                     collN, charN, collBase, charBase, charLut);
-//            if (!collBase || collN == 0 || collN > 256 || charN == 0 || charN > 256) return r;
+          //  EquipLog("  BuildBoneRemap: collN=%u charN=%u collBase=%p charBase=%p charLut=%p",
+          //           collN, charN, collBase, charBase, charLut);
+          //  if (!collBase || collN == 0 || collN > 256 || charN == 0 || charN > 256) return r;
             r.count = static_cast<uint16_t>(collN);
 
             // Pass 1a: match by key_bone_id scan of char bone array
@@ -1164,6 +1196,46 @@ namespace wxl::scripts::equipextension
             EquipLog("material sidecar loaded '%s' rows=%u", path, loaded);
     }
 
+    // WXLItemEntryDisplay.csv columns: ItemEntry, DisplayID. Both required; malformed or duplicate
+    // rows for the same ItemEntry keep the first value seen and log the collision.
+    static void LoadItemDisplaySidecarFile(const char* path)
+    {
+        std::vector<std::string> lines;
+        if (!ReadSidecarLines(path, lines)) return;
+
+        const std::vector<std::string> header = ParseCsvLine(lines[0].c_str());
+        const int cEntry = FindCsvColumn(header, "ItemEntry");
+        int cDisplay = FindCsvColumn(header, "DisplayID");
+        if (cDisplay < 0) cDisplay = FindCsvColumn(header, "DisplayId");
+        if (cEntry < 0 || cDisplay < 0)
+        {
+            EquipLog("item-display sidecar '%s': missing ItemEntry or DisplayID column", path);
+            return;
+        }
+
+        uint32_t loaded = 0;
+        for (size_t lineIndex = 1; lineIndex < lines.size(); ++lineIndex)
+        {
+            if (lines[lineIndex].empty()) continue;
+            const std::vector<std::string> row = ParseCsvLine(lines[lineIndex].c_str());
+            uint32_t itemEntry = 0, displayId = 0;
+            if (!ParseU32(CsvField(row, cEntry), &itemEntry) || itemEntry == 0) continue;
+            if (!ParseU32(CsvField(row, cDisplay), &displayId) || displayId == 0) continue;
+
+            auto ins = g_sidecarItemDisplay.emplace(itemEntry, displayId);
+            if (!ins.second && ins.first->second != displayId)
+            {
+                EquipLog("item-display sidecar '%s': itemEntry=%u already mapped to displayId=%u, "
+                         "ignoring duplicate row displayId=%u", path, itemEntry, ins.first->second, displayId);
+                continue;
+            }
+            ++loaded;
+        }
+
+        if (loaded)
+            EquipLog("item-display sidecar loaded '%s' rows=%u", path, loaded);
+    }
+
     static void LoadSidecarModels()
     {
         if (g_sidecarLoaded) return;
@@ -1173,6 +1245,8 @@ namespace wxl::scripts::equipextension
         LoadSidecarFile("DBFilesClient\\WXLItemDisplayModels.csv");
         LoadMaterialSidecarFile("WXLItemDisplayModelMaterials.csv");
         LoadMaterialSidecarFile("DBFilesClient\\WXLItemDisplayModelMaterials.csv");
+        LoadItemDisplaySidecarFile("WXLItemEntryDisplay.csv");
+        LoadItemDisplaySidecarFile("DBFilesClient\\WXLItemEntryDisplay.csv");
 
         WIN32_FIND_DATAA fd = {};
         HANDLE h = FindFirstFileA("Data\\*.MPQ", &fd);
@@ -1189,13 +1263,17 @@ namespace wxl::scripts::equipextension
                 path += fd.cFileName;
                 path += "\\DBFilesClient\\WXLItemDisplayModelMaterials.csv";
                 LoadMaterialSidecarFile(path.c_str());
+                path = "Data\\";
+                path += fd.cFileName;
+                path += "\\DBFilesClient\\WXLItemEntryDisplay.csv";
+                LoadItemDisplaySidecarFile(path.c_str());
             }
             while (FindNextFileA(h, &fd));
             FindClose(h);
         }
 
-        EquipLog("sidecar table ready: displays=%zu materialDisplays=%zu",
-                 g_sidecarModels.size(), g_sidecarMaterials.size());
+        EquipLog("sidecar table ready: displays=%zu materialDisplays=%zu itemEntryDisplays=%zu",
+                 g_sidecarModels.size(), g_sidecarMaterials.size(), g_sidecarItemDisplay.size());
     }
 
     // ─── Path builders ────────────────────────────────────────────────────────────
@@ -1456,6 +1534,79 @@ namespace wxl::scripts::equipextension
             out[used] = '\0';
         }
     }
+
+static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
+                                                 uint32_t displayId,
+                                                 uint32_t modelColumn,
+                                                 uint32_t partIndex,
+                                                 const char* modelName,
+                                                 const char* raceCode,
+                                                 const char* genderStr,
+                                                 const char* slotFolder,
+                                                 bool isCollection,
+                                                 const char* customFolder,
+                                                 const char* modelStem)
+{
+    if (!out || outSz == 0) return;
+    out[0] = '\0';
+    auto it = g_sidecarMaterials.find(displayId);
+    if (it == g_sidecarMaterials.end()) return;
+
+    // normalize stem
+    std::string normStem;
+    if (modelStem && *modelStem) {
+        normStem = modelStem;
+        auto p = normStem.find_last_of("\\/");
+        if (p != std::string::npos) normStem = normStem.substr(p + 1);
+        p = normStem.find_last_of('.');
+        if (p != std::string::npos) normStem = normStem.substr(0, p);
+    }
+
+    size_t used = 0;
+    for (const SidecarMaterialEntry& m : it->second)
+    {
+        // prefer explicit match, but allow stem match
+        bool matMatch = MaterialEntryMatches(m, modelColumn, partIndex, modelName);
+        bool stemMatch = false;
+        if (m.model[0] && !normStem.empty()) {
+            std::string mstem = m.model;
+            auto p = mstem.find_last_of("\\/");
+            if (p != std::string::npos) mstem = mstem.substr(p + 1);
+            p = mstem.find_last_of('.');
+            if (p != std::string::npos) mstem = mstem.substr(0, p);
+            stemMatch = (_stricmp(mstem.c_str(), normStem.c_str()) == 0);
+        }
+        if (!matMatch && !stemMatch) continue;
+        if (!m.texture[0]) continue;
+
+        // accept SkinMapOnly; use batchIndexes as fallback target if targetBatchIndexes empty
+        const char* targetBatches = FirstNonEmpty(m.targetBatchIndexes, m.batchIndexes);
+        const char* targetSections = FirstNonEmpty(m.targetSkinSectionIds, m.skinSectionIds);
+
+        // build tex path using normalized stem
+        char texPath[264] = {};
+        const char* folder = m.folder[0] ? m.folder : customFolder;
+        BuildTexPath(texPath, sizeof(texPath), m.texture, raceCode, genderStr, 0,
+                     slotFolder, isCollection, folder, normStem.c_str());
+        if (!texPath[0]) continue;
+
+        const uint32_t textureType = m.textureType == static_cast<uint32_t>(-1) ? 0xffffffffu : m.textureType;
+        char item[768];
+        int n = std::snprintf(item, sizeof(item), "%s%u:%u:%s:%s=%s",
+                              used ? "|" : "", m.layer, textureType,
+                              targetBatches ? targetBatches : "", targetSections ? targetSections : "", texPath);
+        if (n <= 0) continue;
+        const size_t len = static_cast<size_t>(n);
+        if (len >= sizeof(item) || used + len >= outSz) break;
+        std::memcpy(out + used, item, len);
+        used += len;
+        out[used] = '\0';
+
+        EquipLog("equip-extension: weapon fallback matched display=%u model='%s' texture='%s' layer=%u",
+                 displayId, m.model, m.texture, m.layer);
+    }
+}
+
 
     // ─── Geoset filter ────────────────────────────────────────────────────────────
 
@@ -1815,18 +1966,297 @@ namespace wxl::scripts::equipextension
         }
     }
 
+    // Best-effort native fallback only -- see the sidecar-first note on LookupItemDisplayId below.
+    // Tries db2::item::kIdTable as a raw record* table indexed by (id - minId), same convention as
+    // db2::map / db2::chrraces in this same file, not a funneled accessor like itemdisplayinfo has.
+    //
+    // Both interpretations tried so far (pointer-array indirection, then flat/contiguous inline
+    // records at kOffDisplayInfoId=0x14) have failed their own self-check in the field: reading back
+    // record[0] does not equal itemEntry, and the failure is a genuine mismatched value (not a guard
+    // fault), so the record IS pointing at readable memory -- just not at the row we think, or the
+    // client's compacted per-item cache doesn't redundantly store the ID at field 0 the way a raw
+    // DBC row would (in which case this self-check can't validate the row at all, correct offset or
+    // not). Diagnosing this further needs a live memory correlation against a known-good (itemEntry,
+    // displayId) pair -- when WXL_EQUIP_LOG is enabled, this dumps a hex window around the computed
+    // candidate address so that can be done by inspection instead of more blind guessing.
+    static uint32_t LookupItemDisplayIdNative(uint32_t itemEntry)
+    {
+        int32_t minId = static_cast<int32_t>(GuardedReadU32(reinterpret_cast<void*>(db2::item::kMinId)));
+        int32_t maxId = static_cast<int32_t>(GuardedReadU32(reinterpret_cast<void*>(db2::item::kMaxId)));
+        if (static_cast<int32_t>(itemEntry) < minId || static_cast<int32_t>(itemEntry) > maxId)
+        {
+            EquipLog("  LookupItemDisplayIdNative: entry=%u out of range [%d,%d] "
+                     "(min/maxId themselves may be stale for this build)", itemEntry, minId, maxId);
+            return 0;
+        }
+
+        uint8_t* record = reinterpret_cast<uint8_t*>(db2::item::kIdTable)
+                         + (itemEntry - static_cast<uint32_t>(minId)) * db2::item::kRecordSize;
+
+        uint32_t selfId = GuardedReadU32(record + 0x00);
+        if (selfId != itemEntry)
+        {
+            EquipLog("  LookupItemDisplayIdNative: entry=%u SELF-CHECK MISMATCH record[0]=%u -- "
+                     "record pointer/indexing is wrong, not just the DisplayInfoID offset", itemEntry, selfId);
+            if (EquipLogEnabled())
+            {
+                // Dump 16 aligned uint32 words (-16..+48 bytes around the candidate record) so a
+                // known-good (itemEntry, displayId) pair can be located by eye. Each word is read
+                // independently guarded, so one bad word can't blank out the rest of the dump.
+                char hex[256] = {};
+                char* p = hex;
+                char* end = hex + sizeof(hex) - 4;
+                for (int base = -16; base < 48 && p < end; base += 4)
+                {
+                    uint32_t word = GuardedReadU32(record + base);
+                    for (int b = 0; b < 4 && p < end; ++b)
+                    {
+                        uint8_t byteVal = static_cast<uint8_t>((word >> (b * 8)) & 0xFF);
+                        p += std::snprintf(p, 4, "%02X ", byteVal);
+                    }
+                }
+                EquipLog("  LookupItemDisplayIdNative: hex[-16..+48) around record=0x%p (LE words): %s",
+                         record, hex);
+            }
+            return 0;
+        }
+
+        constexpr size_t kOffDisplayInfoId = 0x14; // unverified -- see comment above
+        uint32_t displayId = GuardedReadU32(record + kOffDisplayInfoId);
+        EquipLog("  LookupItemDisplayIdNative: entry=%u -> displayId=%u", itemEntry, displayId);
+        return displayId;
+    }
+
+    // Resolves a raw item entry id to its ItemDisplayInfo display id.
+    //
+    // Checks the WXLItemEntryDisplay.csv sidecar override table first -- populate it with known-good
+    // (ItemEntry, DisplayID) pairs from your own item database/SQL dump and this is a guaranteed-correct
+    // O(1) lookup that never touches guesswork about the client's in-memory Item.dbc layout. Falls back
+    // to LookupItemDisplayIdNative only for entries not listed there.
+    static uint32_t LookupItemDisplayId(uint32_t itemEntry)
+    {
+        LoadSidecarModels(); // no-op after the first call
+        auto it = g_sidecarItemDisplay.find(itemEntry);
+        if (it != g_sidecarItemDisplay.end())
+        {
+            EquipLog("  LookupItemDisplayId: entry=%u -> displayId=%u (sidecar override)",
+                     itemEntry, it->second);
+            return it->second;
+        }
+        return LookupItemDisplayIdNative(itemEntry);
+    }
+
     // ─── Event handler implementations ───────────────────────────────────────────
 
-    // Ad-hoc diagnostic handler: confirms the weapon-visual-field hook fires with a correctly
-    // resolved unit pointer, via this module's own EquipLog sink. Still does no rendering work --
-    // this is the point where per-unit weapon model/texture logic gets built next.
+    // Tracks weapon-visual field changes in g_weaponAttached and, once the item entry resolves to a
+    // real ItemDisplayInfo record, registers a baked-texture/material patch for the weapon model the
+    // client itself already loads/attaches natively, via a single VPathPopulateGlobal call that can
+    // do either or both of:
+    //   1. Base ModelTexture_1/2 -- baked directly into the model's own texture-unit table
+    //      (WEAPON_BLADE/OBJECT_SKIN promoted to HARDCODED) the same way VPathPopulate does for a
+    //      freshly-attached armor piece. Vanilla 3.3.5a only auto-binds ModelTexture_1/2 natively for
+    //      Head/Shoulder; for weapons nothing else does it, which is why an otherwise-correctly-
+    //      resolved weapon renders with a blank/white texture.
+    //   2. Sidecar material patching (WXLItemDisplayModelMaterials.csv) -- extra layers beyond
+    //      ModelTexture_1/2 (glow, tint, etc.).
+    // Both are keyed on the model's own real path, not a per-wearer mangled name, so the first
+    // registration for a given displayId covers every subsequent wearer for the rest of the session;
+    // there's nothing left to do at render time (no PerFrame render-context matching, no BindTexSlot
+    // call) since the served bytes already have the texture baked in on the very first load.
+    // owner28 ("the real CMO", same object RebuildAllModels derives from cmo for armor) is resolved
+    // here when available, with a PerFrame retry sweep below for the case where the scene node's
+    // owner back-pointer isn't initialised yet at the time this fires.
     void EquipExtension::OnWeaponVisualChange(const ev::WeaponVisualChangeArgs& a)
     {
         static const char* kSlotNames[3] = { "mainhand", "offhand", "ranged" };
-        const char* slotName = (a.slot < 3) ? kSlotNames[a.slot] : "unknown";
+        if (a.slot >= 3) return; // defensive; core only emits 0/1/2
+        const char* slotName = kSlotNames[a.slot];
 
-        EquipLog("*** OnWeaponVisualChange slot=%u(%s) itemEntry=%u unit=0x%p",
-                 a.slot, slotName, a.itemEntry, a.unit);
+        // wxl::game::unit::Model() dereferences unit->model unguarded. a.unit is derived generically
+        // (any object writing field 0x139/0x13B/0x13D, not verified safe for every possible object
+        // type in the game, only proven correct for our own player object) -- read it guarded instead.
+        void* subObj = a.unit
+            ? GuardedReadPtr(reinterpret_cast<uint8_t*>(a.unit) + unit::kUnitModelField)
+            : nullptr;
+        if (!subObj)
+        {
+            EquipLog("*** OnWeaponVisualChange slot=%u(%s) itemEntry=%u unit=0x%p -- null model, skip",
+                     a.slot, slotName, a.itemEntry, a.unit);
+            return;
+        }
+
+        void* owner28 = GuardedReadPtr(reinterpret_cast<uint8_t*>(subObj) + m2::kOffSceneNodeOwner);
+
+        auto& entry = g_weaponAttached[subObj][a.slot];
+        entry.slot      = a.slot;
+        entry.itemEntry = a.itemEntry;
+        entry.subObj    = subObj;
+        entry.owner28   = owner28;
+        entry.renderCtx = nullptr;
+
+        EquipLog("*** OnWeaponVisualChange slot=%u(%s) itemEntry=%u unit=0x%p subObj=0x%p owner28=0x%p",
+                 a.slot, slotName, a.itemEntry, a.unit, subObj, owner28);
+
+        if (a.itemEntry == 0)
+            return; // slot cleared; nothing to resolve
+
+        uint32_t displayId = LookupItemDisplayId(a.itemEntry);
+        if (displayId == 0)
+            return;
+
+        // Same ItemDisplayInfo lookup OnItemSlotChange already uses for armor, just fed a
+        // self-resolved displayId instead of one read off itemDataPtr.
+        alignas(4) uint8_t dispBuf[db2::itemdisplayinfo::kRecordSize] = {};
+        uint32_t ok = Native<db2::itemdisplayinfo::LookupFn>(db2::itemdisplayinfo::kLookup)(
+            reinterpret_cast<void*>(db2::itemdisplayinfo::kStorageObject), nullptr, displayId, dispBuf);
+        if (!ok)
+        {
+            EquipLog("  weapon ItemDisplayInfo lookup FAILED (displayId=%u)", displayId);
+            return;
+        }
+
+        const char* modelName1 = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffModel1);
+        const char* modelName2 = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffModel2);
+        const char* texName1   = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffTex1);
+        const char* texName2   = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffTex2);
+
+        EquipLog("  weapon model resolved: displayId=%u model1='%s' model2='%s' tex1='%s' tex2='%s'",
+                 displayId,
+                 modelName1 ? modelName1 : "(null)", modelName2 ? modelName2 : "(null)",
+                 texName1 ? texName1 : "(null)", texName2 ? texName2 : "(null)");
+
+        // ─── Sidecar material patching for the native weapon model ──────────────────
+        //
+        // Unlike armor, weapons don't go through AttachEntry/GetRenderCtx here: the client already
+        // natively resolves ModelName_1/2 off ItemDisplayInfo and loads/attaches that M2 itself at
+        // AT_HandRight/AT_HandLeft (and the ranged equivalents). There's nothing for this module to
+        // attach. What sidecar WXLItemDisplayModelMaterials.csv rows *can* still do is patch extra
+        // material/texture layers directly into that same M2's bytes -- glow, edgefade, tint overlays,
+        // anything ModelTexture_1/2 alone can't express -- via VPathPopulateGlobal, which registers a
+        // patched version of the model under its own real (unmangled) archive path. Every future load
+        // of that exact path, by any character, is transparently served the patched bytes; no new
+        // model needs to be attached and no AttachEntry/GetRenderCtx/BindTexSlot plumbing is needed.
+        //
+        // This only works because the patch is keyed on the model's own path, not on a per-wearer
+        // mangled "_wxl_" name (that's what VPathPopulate/AttachEntry are for). That's exactly right
+        // for weapons: the extra layer is a property of the weapon model itself, not of who's holding
+        // it, so a single global registration the first time any player equips displayId covers every
+        // subsequent equip by anyone.
+        LoadSidecarModels(); // no-op after the first call; ensures the materials sidecar is in memory
+
+        const char* icon2str = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffIcon2);
+        uint32_t icon2flags = 0;
+        char customFolder[64] = {};
+        if (icon2str && reinterpret_cast<uintptr_t>(icon2str) > 0x10000
+            && *icon2str && (*icon2str == ':' || (*icon2str >= '0' && *icon2str <= '9')))
+        {
+            uint32_t dummyA_l = 0, dummyA_r = 0, dummyB_l = 0, dummyB_r = 0;
+            ParseIcon2(icon2str, &dummyA_l, &dummyA_r, &dummyB_l, &dummyB_r,
+                       &icon2flags, customFolder, sizeof(customFolder));
+        }
+
+        // Weapon models are not race/gender suffixed by default (matches kSlotConfig's Weapon rows,
+        // defUseRace=defUseGender=false); Icon2 flag 0x80 can still force it for an oddball retail
+        // export that does need per-race/gender weapon variants.
+        const uint32_t pathFlags = (icon2flags & kFlagForceModelRaceGender) ? 0u : (0x2u | 0x4u);
+        const bool needsRaceGender = (pathFlags & (0x2u | 0x4u)) != (0x2u | 0x4u);
+
+        // Only resolve ChrRaces (via owner28, the same "real CMO" pointer the armor path calls cmo)
+        // when a forced-race/gender weapon path could actually need it -- the common case never
+        // touches this and keeps raceCode/genderStr as empty, unused strings.
+        const char* raceCode  = "";
+        const char* genderStr = "";
+        if (needsRaceGender && owner28)
+        {
+            uint32_t raceId = GuardedReadU32(reinterpret_cast<uint8_t*>(owner28) + m2::kOffCmoRace);
+            uint32_t low    = *reinterpret_cast<uint32_t*>(db2::chrraces::kMinId);
+            uint32_t high   = *reinterpret_cast<uint32_t*>(db2::chrraces::kMaxId);
+            if (raceId >= low && raceId <= high)
+            {
+                uint8_t* idTable = *reinterpret_cast<uint8_t**>(db2::chrraces::kIdTable);
+                void* chrRec = *reinterpret_cast<void**>(idTable + (raceId - low) * sizeof(void*));
+                if (chrRec)
+                    raceCode = *reinterpret_cast<const char**>(
+                        reinterpret_cast<uint8_t*>(chrRec) + db2::chrraces::kOffRecordPrefix);
+            }
+            uint32_t genderIdx = GuardedReadU32(reinterpret_cast<uint8_t*>(owner28) + m2::kOffCmoGender);
+            genderStr = *reinterpret_cast<const char**>(db2::genderstrings::kTable + genderIdx * sizeof(void*));
+            if (!raceCode) raceCode = "";
+            if (!genderStr) genderStr = "";
+        }
+
+        static const uint32_t kWeaponModelSlotIndex[3] = { 11, 12, 13 }; // main/off/ranged -> kSlotConfig
+        const SlotConfig& wcfg = kSlotConfig[kWeaponModelSlotIndex[a.slot]];
+
+        auto patchWeaponModel = [&](const char* modelName, const char* texName, uint32_t modelColumn)
+        {
+            if (!modelName || !*modelName) return;
+
+            // Defensive ":geosets" strip -- collection-style suffixes aren't meaningful here since
+            // we're patching the existing native model in place, not filtering attached geometry.
+            char stem[264];
+            const char* colon = std::strchr(modelName, ':');
+            size_t len = colon ? static_cast<size_t>(colon - modelName) : std::strlen(modelName);
+            if (len >= sizeof(stem)) len = sizeof(stem) - 1;
+            std::memcpy(stem, modelName, len);
+            stem[len] = '\0';
+            if (!stem[0]) return;
+
+            if (needsRaceGender && (!*raceCode || !*genderStr))
+            {
+                EquipLog("  weapon patch: model=%u '%s' -- forced race/gender path requested "
+                         "(Icon2 flag 0x80) but race/gender could not be resolved, skipping", modelColumn, stem);
+                return;
+            }
+
+            char modelPath[264];
+            BuildSlotPath(modelPath, stem, raceCode, genderStr, pathFlags, wcfg.folder, false,
+                          customFolder[0] ? customFolder : nullptr);
+
+            // Base ModelTexture_N -- baked directly into the model's own texture-unit table
+            // (WEAPON_BLADE/OBJECT_SKIN promoted to HARDCODED, same as VPathPopulate does for a
+            // freshly-attached armor piece) rather than bound at runtime. Vanilla 3.3.5a only
+            // auto-binds ModelTexture_1/2 natively for Head/Shoulder; for weapons nothing else
+            // does it, which is why an otherwise-correctly-resolved weapon renders with a blank/
+            // white texture. Baking it into the served bytes means the very first load already has
+            // the right texture -- no per-frame render-context matching or BindTexSlot call needed.
+            char texPath[264] = {};
+            if (texName && *texName)
+                BuildTexPath(texPath, sizeof(texPath), texName, raceCode, genderStr,
+                             pathFlags, wcfg.folder, false,
+                             customFolder[0] ? customFolder : nullptr, stem);
+
+            // Sidecar material patch (WXLItemDisplayModelMaterials.csv) -- extra layers beyond
+            // ModelTexture_1/2 (glow, tint, edgefade...). Independent of texPath above; either or
+            // both can be empty and VPathPopulateGlobal just skips whichever step has nothing to do.
+            char matTexSpec[2048] = {};
+            BuildMaterialPatchSpecWeaponFallback(matTexSpec, sizeof(matTexSpec), displayId, modelColumn, 0, stem,
+                                   raceCode, genderStr, wcfg.folder, false,
+                                   customFolder[0] ? customFolder : nullptr, stem);
+            if (!matTexSpec[0])
+                EquipLog("  weapon patch: model=%u '%s' -- no material sidecar rows", modelColumn, stem);
+
+            if (!texPath[0] && !matTexSpec[0])
+            {
+                EquipLog("  weapon patch: model=%u '%s' -- nothing to bake (no ModelTexture_N, "
+                         "no material sidecar rows)", modelColumn, stem);
+                return;
+            }
+
+            bool registered = VPathPopulateGlobal(modelPath, texPath[0] ? texPath : nullptr,
+                                                   matTexSpec[0] ? matTexSpec : nullptr);
+            EquipLog("  weapon patch: model=%u path='%s' tex='%s' spec='%s' registered=%d",
+                     modelColumn, modelPath, texPath, matTexSpec, registered ? 1 : 0);
+        };
+
+        patchWeaponModel(modelName1, texName1, 0);
+        patchWeaponModel(modelName2, texName2, 1);
+
+        // TODO: attaching an *additional* M2 to a weapon (as opposed to patching the one the client
+        // already loads) still needs the same three pieces the old comment here described: a real
+        // attach-point RE pass for weapon-specific AT_ ids, SafeGetRenderCtx(owner28, path), and the
+        // BindTexSlot/AttachToScene sequence the armor path uses. Out of scope for the baked-texture
+        // and material-patch features above, neither of which need it.
     }
 
     void EquipExtension::OnItemSlotChange(const ev::ItemSlotChangeArgs& a)
@@ -2186,6 +2616,29 @@ namespace wxl::scripts::equipextension
     void EquipExtension::OnM2PerFrameUpdate(const ev::M2PerFrameUpdateArgs& a)
     {
         void* renderCtx = a.renderCtx;
+
+        // Weapon owner28 retry sweep: OnWeaponVisualChange can fire before the character's scene
+        // node has an initialised owner back-pointer (owner28 == null), same timing window
+        // RebuildAllModels already defers around for armor via this same PerFrame tick. Runs
+        // independent of g_attached below -- must not be skipped by g_attached's own early-return.
+        if (!g_weaponAttached.empty())
+        {
+            for (auto& [subObj, entries] : g_weaponAttached)
+            {
+                for (auto& e : entries)
+                {
+                    if (e.itemEntry == 0 || e.owner28) continue; // empty slot, or already resolved
+                    void* owner28 = GuardedReadPtr(reinterpret_cast<uint8_t*>(subObj) + m2::kOffSceneNodeOwner);
+                    if (owner28)
+                    {
+                        e.owner28 = owner28;
+                        EquipLog("  weapon owner28 resolved (deferred): slot=%u itemEntry=%u subObj=0x%p owner28=0x%p",
+                                 e.slot, e.itemEntry, subObj, owner28);
+                    }
+                }
+            }
+        }
+
         if (g_attached.empty()) return;
 
         // Purge dead CMOs: cmo->sceneNode is zeroed when WoW frees the character model object.
