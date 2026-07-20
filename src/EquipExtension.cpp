@@ -50,7 +50,7 @@ namespace wxl::scripts::equipextension
     };
 
     // Maps collection bone index → character bone index (0xFF = unmatched).
-    // Built by 3-pass matching: (1a) key_bone_id raw scan, (1b) BoneIndicesByID LUT,
+    // Built by 3-pass matching: (1a) BoneNameCRC, (1b) key_bone_id raw scan, (1c) BoneIndicesByID LUT,
     // (1c) BoneNameCRC, then (2) parent-chain propagation.
     // Retail collection M2s (full-body chest pieces etc.) routinely have 60-100+ bones;
     // 48 was too small and caused the early-exit, leaving count=0 for all collection models.
@@ -218,7 +218,23 @@ namespace wxl::scripts::equipextension
             if (!collBase || collN == 0 || collN > 256) return r;
             r.count = static_cast<uint16_t>(collN);
 
-            // Pass 1a: match by key_bone_id scan of char bone array
+            // Pass 1a: bone name CRC match for remaining unmatched bones
+            if (charBase)
+            {
+                for (uint32_t i = 0; i < collN; ++i)
+                {
+                    if (r.collToChar[i] != 0xFF) continue;
+                    uint32_t collCrc = *reinterpret_cast<uint32_t*>(collBase + i * m2::kBoneStride + m2::kOffBoneNameCrc);
+                    if (collCrc == 0) continue;
+                    for (uint32_t j = 0; j < charN && j < 255; ++j)
+                    {
+                        uint32_t charCrc = *reinterpret_cast<uint32_t*>(charBase + j * m2::kBoneStride + m2::kOffBoneNameCrc);
+                        if (charCrc == collCrc) { r.collToChar[i] = static_cast<uint8_t>(j); break; }
+                    }
+                }
+            }
+
+            // Pass 1b: match by key_bone_id scan of char bone array
             if (charBase)
             {
                 for (uint32_t i = 0; i < collN; ++i)
@@ -236,7 +252,7 @@ namespace wxl::scripts::equipextension
                 }
             }
 
-            // Pass 1b: BoneIndicesByID LUT for unmatched bones
+            // Pass 1c: BoneIndicesByID LUT for unmatched bones
             if (charLut)
             {
                 for (uint32_t i = 0; i < collN; ++i)
@@ -246,22 +262,6 @@ namespace wxl::scripts::equipextension
                     if (key < 0 || static_cast<uint32_t>(key) >= charLutN) continue;
                     int16_t ci = charLut[key];
                     if (ci >= 0) r.collToChar[i] = static_cast<uint8_t>(ci);
-                }
-            }
-
-            // Pass 1c: bone name CRC match for remaining unmatched bones
-            if (charBase)
-            {
-                for (uint32_t i = 0; i < collN; ++i)
-                {
-                    if (r.collToChar[i] != 0xFF) continue;
-                    uint32_t collCrc = *reinterpret_cast<uint32_t*>(collBase + i * m2::kBoneStride + m2::kOffBoneNameCrc);
-                    if (collCrc == 0) continue;
-                    for (uint32_t j = 0; j < charN && j < 255; ++j)
-                    {
-                        uint32_t charCrc = *reinterpret_cast<uint32_t*>(charBase + j * m2::kBoneStride + m2::kOffBoneNameCrc);
-                        if (charCrc == collCrc) { r.collToChar[i] = static_cast<uint8_t>(j); break; }
-                    }
                 }
             }
 
