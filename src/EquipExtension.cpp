@@ -16,27 +16,18 @@
 
 #include "EquipExtension.hpp"
 #include "VirtualPath.hpp"
-#include "core/Logger.hpp"
 #include "events/Event.hpp"
 #include "game/Binding.hpp"
-#include "game/io/Io.hpp"
 #include "game/m2/M2.hpp"
-#include "game/unit/Unit.hpp"
-#include "offsets/engine/Io.hpp"
 #include "offsets/game/DB2.hpp"
 #include "offsets/game/M2.hpp"
-#include "offsets/game/Unit.hpp"
 
 #include <windows.h>
 
 #include <cstddef>
 #include <cstdio>
-#include <cstdarg>
 #include <cstdint>
 #include <cstring>
-#include <cstdlib>
-#include <array>
-#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -45,7 +36,6 @@ namespace wxl::scripts::equipextension
     namespace ev   = wxl::events;
     namespace m2   = wxl::offsets::game::m2;
     namespace db2  = wxl::offsets::game::db2;
-    namespace unit = wxl::offsets::game::unit;
     namespace gm2  = wxl::game::m2;
     using wxl::game::Native;
 
@@ -68,36 +58,6 @@ namespace wxl::scripts::equipextension
     {
         uint16_t count;
         uint8_t  collToChar[256];
-        void*    collectionModel;
-        void*    characterModel;
-    };
-
-    struct SidecarModelEntry
-    {
-        uint32_t modelSlot    = static_cast<uint32_t>(-1);
-        uint32_t attachId     = static_cast<uint32_t>(-1);
-        uint32_t modelFlags   = 0x2 | 0x4; // exact path unless the sidecar asks for race/gender suffixes
-        uint32_t textureFlags = 0;
-        char     folder[32]   = {};
-        char     model[264]   = {};
-        char     texture[264] = {};
-        GeosetFilter geoFilter = {};
-    };
-
-    struct SidecarMaterialEntry
-    {
-        uint32_t modelIndex  = static_cast<uint32_t>(-1);
-        uint32_t modelColumn = static_cast<uint32_t>(-1);
-        uint32_t layer       = static_cast<uint32_t>(-1);
-        uint32_t textureType = static_cast<uint32_t>(-1);
-        char     folder[32]  = {};
-        char     model[264]  = {};
-        char     texture[264] = {};
-        char     skinSectionIds[256] = {};
-        char     batchIndexes[256] = {};
-        char     targetSkinSectionIds[256] = {};
-        char     targetBatchIndexes[256] = {};
-        char     targetMode[32] = {};
     };
 
     // One attachment entry per attached M2. Keyed by CharModelObject pointer in g_attached.
@@ -110,54 +70,17 @@ namespace wxl::scripts::equipextension
         char        keyBuf[264] = {};        // real M2 path (used for matching/dedup)
         char        mangledKeyBuf[264] = {}; // virtual _wxl_ path for GetRenderCtx (collection only)
         char        texBuf[264] = {};    // BLP path for BindTexSlot on re-attach
-        char        matTexBuf[2048] = {}; // batch-scoped material texture patches for virtual M2 bytes
         GeosetFilter geoFilter  = {};
         BoneRemap    boneRemap  = {};
-        uint32_t    mergeKey = 0; // non-zero keeps logical semicolon collection models separate
         bool        perFrameLogged    = false; // suppress repeated per-frame noise after first log
         bool        charSweepApplied = false; // set when character-model PerFrame sweep first copies bones
         bool        bbpLogDone       = false; // suppress OnBuildBonePalette remap dump after first fire
-        bool        cloneBbpLogDone  = false; // suppress duplicate-ModelFrame fallback noise
     };
-
-    // ─── Weapon attachment scaffold ─────────────────────────────────────────────
-    //
-    // Weapons have no wrapper 'cmo' (see OnItemSlotChange / hkSlotDispatch) -- OnWeaponVisualChange
-    // hands us unit->model, which is already equal to cmo->sceneNode ('subObj' in the armor path,
-    // confirmed by direct comparison against a live OnItemSlotChange hit on the same character).
-    // So this map is keyed by subObj directly, one step ahead of g_attached's cmo key, and its
-    // matching logic (see the OnM2PerFrameUpdate-equivalent sweep, still TODO) compares subObj
-    // against renderCtx directly -- no cmo->sceneNode indirection needed, we already start there.
-    struct WeaponAttachEntry
-    {
-        uint32_t slot      = static_cast<uint32_t>(-1); // 0=mainhand, 1=offhand, 2=ranged
-        uint32_t itemEntry = 0;                          // raw item entry id (0 = slot empty)
-        void*    subObj    = nullptr;                    // == unit->model; stamped at last update
-        void*    owner28   = nullptr;                    // *(subObj + kOffSceneNodeOwner); "real CMO"
-        void*    renderCtx = nullptr;                     // TODO: set once a real model path is loaded
-    };
-
-    // subObj (== unit->model) -> weapon attach state for that character/unit.
-    // std::array, not a raw C-array: unordered_map's value type needs to be movable/assignable
-    // for operator[]/insert, which a raw T[3] is not.
-    static std::unordered_map<void*, std::array<WeaponAttachEntry, 3>> g_weaponAttached; // [0]=main [1]=off [2]=ranged
 
     // ─── File-scope state ─────────────────────────────────────────────────────────
 
     // cmo (CharModelObject*) → attached M2 entries for that character
     static std::unordered_map<void*, std::vector<AttachEntry>> g_attached;
-
-    static bool g_sidecarLoaded = false;
-    static std::unordered_map<uint32_t, std::vector<SidecarModelEntry>> g_sidecarModels;
-    static std::unordered_map<uint32_t, std::vector<SidecarMaterialEntry>> g_sidecarMaterials;
-
-    // Optional itemEntry -> ItemDisplayInfo displayId override table, loaded from
-    // WXLItemEntryDisplay.csv. Exists because the client's own in-memory Item.dbc storage layout
-    // (db2::item) is NOT reliably parseable from outside the client (see LookupItemDisplayId) --
-    // this table lets a mapper supply known-correct entry->displayId pairs directly (e.g. pulled
-    // from their own item database/SQL dump) instead of depending on that guesswork. Checked first;
-    // the raw-memory lookup is only a fallback for entries not listed here.
-    static std::unordered_map<uint32_t, uint32_t> g_sidecarItemDisplay;
 
     // Set to the cmo being processed in RebuildAllModels Phase1. OnM2SkinFinalize uses
     // this to apply the filter during a synchronous load that fires kFinalizeSkin inside
@@ -175,19 +98,8 @@ namespace wxl::scripts::equipextension
         bool        defUseGender;
     };
 
-    // Indexed by internal model slot (0-13), matching sub_4f2640's first arg.
-    //
-    // Slots 11-13 (weapons) are new: unlike armor slots, the client already natively
-    // attaches the weapon's own ModelName_1/2 at these attach points, so these entries
-    // mainly matter for (a) sidecar-driven material patches on the native weapon model
-    // and (b) any *additional* attached M2 the sidecar/DBC asks for. Default attach IDs
-    // follow the classic ItemVisual convention: 1=HandRight (mainhand), 2=HandLeft
-    // (offhand/shield), 3/4=ElbowRight/Left, dual-purposed as the ranged weapon + quiver
-    // attach points. Verify against WXL_EQUIP_LOG output for your client build; the
-    // upstream WarcraftXL core hook must also dispatch OnItemSlotChange/OnItemSlotClear
-    // for these WoW equip slots (15/16/17) with a matching modelSlot value for any of
-    // this to fire at all -- see the caveat in the PR/README notes.
-    static const SlotConfig kSlotConfig[14] = {
+    // Indexed by internal model slot (0-10), matching sub_4f2640's first arg.
+    static const SlotConfig kSlotConfig[11] = {
         { "Head",     11,  55, true,  true  }, // 0  HEAD
         { "Shoulder",  6,   5, false, false }, // 1  SHOULDER (Model1=left/6, Model2=right/5)
         { "Shirt",    34,  34, false, false }, // 2  SHIRT
@@ -199,12 +111,7 @@ namespace wxl::scripts::equipextension
         { "Glove",     1,   2, false, false }, // 8  HAND
         { "Cape",     12,  12, false, false }, // 9  BACK
         { "Tabard",   34,  34, false, false }, // 10 TABARD
-        { "Weapon",    1,   1, false, false }, // 11 MAINHAND (HandRight_ItemVisual1)
-        { "Weapon",    2,   2, false, false }, // 12 OFFHAND  (HandLeft_ItemVisual2, also shields)
-        { "Weapon",    3,   4, false, false }, // 13 RANGED   (bow/gun=3, quiver/ammo=4)
     };
-    constexpr uint32_t kCollectionAttach = 19;
-    constexpr uint32_t kFlagForceModelRaceGender = 0x80;
 
     // WoW C++ equip slot (0-18) → internal model slot. UINT32_MAX = not handled here.
     static const uint32_t kEquipToModelSlot[19] = {
@@ -218,53 +125,24 @@ namespace wxl::scripts::equipextension
         6,                       // 7  FEET
         7,                       // 8  WRIST
         8,                       // 9  HAND
-        static_cast<uint32_t>(-1), // 10 deferred (FINGER1)
-        static_cast<uint32_t>(-1), // 11 deferred (FINGER2)
-        static_cast<uint32_t>(-1), // 12 deferred (TRINKET1)
-        static_cast<uint32_t>(-1), // 13 deferred (TRINKET2)
+        static_cast<uint32_t>(-1), // 10 deferred
+        static_cast<uint32_t>(-1), // 11 deferred
+        static_cast<uint32_t>(-1), // 12 deferred
+        static_cast<uint32_t>(-1), // 13 deferred
         9,                       // 14 BACK
-        15,                      // 15 MAINHAND
-        16,                      // 16 OFFHAND
-        17,                      // 17 RANGED
+        static_cast<uint32_t>(-1), // 15 deferred (weapons)
+        static_cast<uint32_t>(-1), // 16 deferred (weapons)
+        static_cast<uint32_t>(-1), // 17 deferred (weapons)
         10,                      // 18 TABARD
     };
 
     // ─── Debug logging ───────────────────────────────────────────────────────────
 
-    static bool EquipLogEnabled() noexcept
-    {
-        static int enabled = []() noexcept -> int {
-#pragma warning(suppress: 4996)
-            const char* env = std::getenv("WXL_EQUIP_LOG");
-            if (env && *env && *env != '0' && *env != 'n' && *env != 'N')
-                return 1;
-
-#pragma warning(suppress: 4996)
-            FILE* flag = std::fopen("WarcraftXL_equip.log.enable", "rb");
-            if (!flag) return 0;
-            std::fclose(flag);
-            return 1;
-        }();
-        return enabled != 0;
-    }
-
-    static bool BoneCopyEnabled() noexcept
-    {
-        static int enabled = []() noexcept -> int {
-            char env[16] = {};
-            const DWORD n = GetEnvironmentVariableA("WXL_EQUIP_BONE_COPY", env, sizeof(env));
-            if (n > 0 && (env[0] == '0' || env[0] == 'n' || env[0] == 'N' ||
-                          env[0] == 'f' || env[0] == 'F')) return 0;
-            return GetFileAttributesA("WarcraftXL_equip_bone_copy.disable") == INVALID_FILE_ATTRIBUTES ? 1 : 0;
-        }();
-        return enabled != 0;
-    }
-
-    // Verbose equip diagnostics are opt-in. They touch very hot model/skin/per-frame paths, and opening
-    // + flushing the log for every line can dominate frame time on HD-equipment-heavy scenes.
+    // Append a line to WarcraftXL_equip.log in the game directory.
+    // fopen("a") is safe to call from any thread; disk I/O only, no WoW state touched.
+    // Toggle off by deleting or renaming the log file between sessions.
     static void EquipLog(const char* fmt, ...) noexcept
     {
-        if (!EquipLogEnabled()) return;
 #pragma warning(suppress: 4996)
         FILE* f = std::fopen("WarcraftXL_equip.log", "a");
         if (!f) return;
@@ -273,18 +151,6 @@ namespace wxl::scripts::equipextension
         va_end(ap);
         std::fputc('\n', f);
         std::fclose(f);
-    }
-
-    static bool SameAttachModelGroup(const AttachEntry& a, const AttachEntry& b) noexcept
-    {
-        const bool aFiltered = a.geoFilter.count > 0;
-        const bool bFiltered = b.geoFilter.count > 0;
-        return a.mergeKey == b.mergeKey &&
-               a.attachId == b.attachId &&
-               aFiltered == bFiltered &&
-               std::strcmp(a.keyBuf, b.keyBuf) == 0 &&
-               std::strcmp(a.texBuf, b.texBuf) == 0 &&
-               std::strcmp(a.matTexBuf, b.matTexBuf) == 0;
     }
 
     // ─── SEH helpers (no C++ objects — safe to use __try/__except) ───────────────
@@ -303,103 +169,6 @@ namespace wxl::scripts::equipextension
         __try { v = *static_cast<void* const*>(addr); }
         __except (EXCEPTION_EXECUTE_HANDLER) {}
         return v;
-    }
-
-    static void* NativeParentGuarded(void* instance) noexcept
-    {
-        if (!instance) return nullptr;
-        void* parent = GuardedReadPtr(reinterpret_cast<uint8_t*>(instance) + m2::kOffInstParent);
-        return parent != instance ? parent : nullptr;
-    }
-
-    static void* FindAncestorWithModelGuarded(void* instance, void* wantedModel) noexcept
-    {
-        if (!instance || !wantedModel) return nullptr;
-        void* seen[32] = {};
-        void* current = NativeParentGuarded(instance);
-        for (uint32_t depth = 0; depth < 32; ++depth)
-        {
-            if (!current) return nullptr;
-            for (uint32_t i = 0; i < depth; ++i) if (seen[i] == current) return nullptr;
-            seen[depth] = current;
-            if (GuardedReadPtr(reinterpret_cast<uint8_t*>(current) + m2::kOffInstModel) == wantedModel)
-                return current;
-            current = NativeParentGuarded(current);
-        }
-        return nullptr;
-    }
-
-    static bool BoneRemapHasMatch(const BoneRemap& remap) noexcept
-    {
-        if (remap.count == 0 || remap.count > 256) return false;
-        for (uint32_t i = 0; i < remap.count; ++i) if (remap.collToChar[i] != 0xFF) return true;
-        return false;
-    }
-
-    static bool BoneRemapMatchesContextsGuarded(const BoneRemap& remap, void* collectionCtx,
-                                                void* characterCtx) noexcept
-    {
-        if (!BoneRemapHasMatch(remap) || !collectionCtx || !characterCtx || collectionCtx == characterCtx ||
-            !remap.collectionModel || !remap.characterModel) return false;
-        return GuardedReadPtr(reinterpret_cast<uint8_t*>(collectionCtx) + m2::kOffInstModel) == remap.collectionModel &&
-               GuardedReadPtr(reinterpret_cast<uint8_t*>(characterCtx) + m2::kOffInstModel) == remap.characterModel;
-    }
-
-    static uint32_t RenderCtxBoneCountGuarded(void* renderCtx) noexcept
-    {
-        if (!renderCtx) return 0;
-        __try
-        {
-            void* model = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(renderCtx) + m2::kOffInstModel);
-            if (!model) return 0;
-            auto* header = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(model) + m2::kOffModelHeader);
-            if (!header) return 0;
-            const uint32_t count = *reinterpret_cast<uint32_t*>(header + m2::kOffHdrBoneCount);
-            return count <= 256 ? count : 0;
-        }
-        __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
-    }
-
-    static bool CopyRemappedBonesGuarded(uint8_t* dstBuf, uint32_t dstBoneCount,
-                                         const uint8_t* srcBuf, uint32_t srcBoneCount,
-                                         const BoneRemap& remap, void* dstRenderCtx,
-                                         void* srcRenderCtx) noexcept
-    {
-        if (!BoneCopyEnabled())
-        {
-            static bool logged = false;
-            if (!logged)
-            {
-                logged = true;
-                WLOG_WARN("equip-extension: manual collection bone copies disabled for isolation test");
-            }
-            return true;
-        }
-        if (!dstBuf || !srcBuf || dstBuf == srcBuf || !dstRenderCtx || !srcRenderCtx ||
-            remap.count == 0 || remap.count > 256 || dstBoneCount == 0 || srcBoneCount == 0 ||
-            remap.count != dstBoneCount || srcBoneCount > 256 ||
-            !remap.collectionModel || !remap.characterModel ||
-            GuardedReadPtr(reinterpret_cast<uint8_t*>(dstRenderCtx) + m2::kOffInstModel) != remap.collectionModel ||
-            GuardedReadPtr(reinterpret_cast<uint8_t*>(srcRenderCtx) + m2::kOffInstModel) != remap.characterModel)
-            return false;
-
-        __try
-        {
-            for (uint32_t bi = 0; bi < remap.count; ++bi)
-            {
-                uint8_t ci = remap.collToChar[bi];
-                if (ci == 0xFF) continue;
-                if (ci >= srcBoneCount) continue;
-                std::memcpy(dstBuf + bi * m2::kBonePaletteStride,
-                            srcBuf + ci * m2::kBonePaletteStride,
-                            m2::kBonePaletteStride);
-            }
-        }
-        __except (EXCEPTION_EXECUTE_HANDLER)
-        {
-            return false;
-        }
-        return true;
     }
 
     // SEH-only wrapper: no C++ objects in this function, __try is safe.
@@ -429,8 +198,6 @@ namespace wxl::scripts::equipextension
             void* collM2  = *reinterpret_cast<void**>(collBytes + m2::kOffInstModel);
             void* charM2  = *reinterpret_cast<void**>(charBytes + m2::kOffInstModel);
             if (!collM2 || !charM2) return r;
-            r.collectionModel = collM2;
-            r.characterModel = charM2;
 
             // M2AnimData = raw M2 file buffer = M2FileHeader (at m2_inst+0x150)
             auto* collHdr = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(collM2) + m2::kOffModelHeader);
@@ -446,9 +213,9 @@ namespace wxl::scripts::equipextension
             uint32_t charLutN = *reinterpret_cast<uint32_t*>(charHdr + m2::kOffHdrBoneIdxLutCount);
             int16_t* charLut  = *reinterpret_cast<int16_t**>(charHdr + m2::kOffHdrBoneIdxLutPtr);
 
-          //  EquipLog("  BuildBoneRemap: collN=%u charN=%u collBase=%p charBase=%p charLut=%p",
-          //           collN, charN, collBase, charBase, charLut);
-          //  if (!collBase || collN == 0 || collN > 256 || charN == 0 || charN > 256) return r;
+            EquipLog("  BuildBoneRemap: collN=%u charN=%u collBase=%p charBase=%p charLut=%p",
+                     collN, charN, collBase, charBase, charLut);
+            if (!collBase || collN == 0 || collN > 256) return r;
             r.count = static_cast<uint16_t>(collN);
 
             // Pass 1a: match by key_bone_id scan of char bone array
@@ -478,8 +245,7 @@ namespace wxl::scripts::equipextension
                     int32_t key = *reinterpret_cast<int32_t*>(collBase + i * m2::kBoneStride + m2::kOffBoneKeyId);
                     if (key < 0 || static_cast<uint32_t>(key) >= charLutN) continue;
                     int16_t ci = charLut[key];
-                    if (ci >= 0 && static_cast<uint32_t>(ci) < charN && ci < 255)
-                        r.collToChar[i] = static_cast<uint8_t>(ci);
+                    if (ci >= 0) r.collToChar[i] = static_cast<uint8_t>(ci);
                 }
             }
 
@@ -499,8 +265,8 @@ namespace wxl::scripts::equipextension
                 }
             }
 
-            // Accessory chains in paper-doll collection models can be deeper than eight bones.
-            for (uint32_t pass = 0; pass < collN; ++pass)
+            // Pass 2: propagate matched values down unmatched parent chains (up to 8 iterations)
+            for (int pass = 0; pass < 8; ++pass)
             {
                 bool changed = false;
                 for (uint32_t i = 0; i < collN; ++i)
@@ -536,8 +302,7 @@ namespace wxl::scripts::equipextension
 
     // flags: 0x1=hide geoset, 0x2=no gender, 0x4=no race,
     //        0x8=append race to tex, 0x10=append gender to tex,
-    //        0x20=model in subfolder, 0x40=new _Hu_F suffix,
-    //        0x80=force model race/gender suffix
+    //        0x20=model in subfolder, 0x40=new _Hu_F suffix
 
     static GeosetFilter ParseGeosetFilter(const char* spec)
     {
@@ -553,240 +318,6 @@ namespace wxl::scripts::equipextension
             else break;
         }
         return f;
-    }
-
-    static bool CopyListPart(const char* list, uint32_t index, char* out, size_t outSz)
-    {
-        if (outSz == 0) return false;
-        out[0] = '\0';
-        if (!list) return false;
-
-        const char* part = list;
-        uint32_t cur = 0;
-        for (;;)
-        {
-            const char* end = part;
-            while (*end && *end != ';') ++end;
-
-            if (cur == index)
-            {
-                while (part < end && (*part == ' ' || *part == '\t')) ++part;
-                while (end > part && (end[-1] == ' ' || end[-1] == '\t')) --end;
-                size_t len = static_cast<size_t>(end - part);
-                if (len >= outSz) len = outSz - 1;
-                if (len) std::memcpy(out, part, len);
-                out[len] = '\0';
-                return true;
-            }
-
-            if (!*end) break;
-            part = end + 1;
-            ++cur;
-        }
-        return false;
-    }
-
-    static void CopyString(char* out, size_t outSz, const char* value) noexcept
-    {
-        if (!out || outSz == 0) return;
-        out[0] = '\0';
-        if (!value) return;
-        std::strncpy(out, value, outSz - 1);
-        out[outSz - 1] = '\0';
-    }
-
-    static std::string TrimCopy(std::string value)
-    {
-        size_t first = 0;
-        while (first < value.size() && (value[first] == ' ' || value[first] == '\t')) ++first;
-        size_t last = value.size();
-        while (last > first)
-        {
-            const char c = value[last - 1];
-            if (c != ' ' && c != '\t' && c != '\r' && c != '\n') break;
-            --last;
-        }
-        return value.substr(first, last - first);
-    }
-
-    static std::string NormalizeCsvName(const std::string& value)
-    {
-        std::string out;
-        out.reserve(value.size());
-        for (char c : value)
-        {
-            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) out.push_back(c);
-        }
-        return out;
-    }
-
-    static std::vector<std::string> ParseCsvLine(const char* line)
-    {
-        std::vector<std::string> fields;
-        std::string field;
-        bool quoted = false;
-        for (const char* p = line; *p; ++p)
-        {
-            char c = *p;
-            if (c == '\r' || c == '\n')
-            {
-                if (!quoted) break;
-            }
-            if (quoted)
-            {
-                if (c == '"')
-                {
-                    if (p[1] == '"') { field.push_back('"'); ++p; }
-                    else quoted = false;
-                }
-                else field.push_back(c);
-            }
-            else
-            {
-                if (c == '"') quoted = true;
-                else if (c == ',') { fields.push_back(TrimCopy(field)); field.clear(); }
-                else field.push_back(c);
-            }
-        }
-        fields.push_back(TrimCopy(field));
-        return fields;
-    }
-
-    static int FindCsvColumn(const std::vector<std::string>& header, const char* name)
-    {
-        const std::string wanted = NormalizeCsvName(name);
-        for (size_t i = 0; i < header.size(); ++i)
-            if (NormalizeCsvName(header[i]) == wanted)
-                return static_cast<int>(i);
-        return -1;
-    }
-
-    static const char* CsvField(const std::vector<std::string>& row, int column) noexcept
-    {
-        if (column < 0 || static_cast<size_t>(column) >= row.size()) return "";
-        return row[static_cast<size_t>(column)].c_str();
-    }
-
-    static bool ParseU32(const char* text, uint32_t* out) noexcept
-    {
-        if (!text || !*text || !out) return false;
-        char* end = nullptr;
-        unsigned long value = std::strtoul(text, &end, 10);
-        if (end == text) return false;
-        *out = static_cast<uint32_t>(value);
-        return true;
-    }
-
-    static bool StartsWithCI(const char* s, const char* prefix) noexcept;
-    static bool ContainsCI(const char* s, const char* needle) noexcept;
-
-    static uint32_t ParseModelColumn(const char* value) noexcept
-    {
-        if (!value || !*value) return static_cast<uint32_t>(-1);
-        uint32_t numeric = 0;
-        if (ParseU32(value, &numeric))
-        {
-            if (numeric == 0 || numeric == 1) return numeric;
-            if (numeric == 2) return 1;
-            return static_cast<uint32_t>(-1);
-        }
-
-        if (ContainsCI(value, "ModelName_1") || ContainsCI(value, "ModelTexture_1") ||
-            ContainsCI(value, "Model_1") || ContainsCI(value, "Texture_1"))
-            return 0;
-        if (ContainsCI(value, "ModelName_2") || ContainsCI(value, "ModelTexture_2") ||
-            ContainsCI(value, "Model_2") || ContainsCI(value, "Texture_2"))
-            return 1;
-        return static_cast<uint32_t>(-1);
-    }
-
-    static void NormalizedStemKey(const char* value, char* out, size_t outSz) noexcept
-    {
-        if (!out || outSz == 0) return;
-        out[0] = '\0';
-        if (!value) return;
-
-        const char* base = value;
-        for (const char* p = value; *p; ++p)
-            if (*p == '\\' || *p == '/') base = p + 1;
-
-        const char* end = base + std::strlen(base);
-        for (const char* p = base; *p; ++p)
-        {
-            if (*p == ':' || *p == '.') { end = p; break; }
-        }
-
-        size_t n = 0;
-        for (const char* p = base; p < end && n + 1 < outSz; ++p)
-        {
-            char c = *p;
-            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')
-                out[n++] = c;
-        }
-        out[n] = '\0';
-    }
-
-    static bool ModelStemMatches(const char* sidecarModel, const char* model) noexcept
-    {
-        if (!sidecarModel || !*sidecarModel) return true;
-        char a[264], b[264];
-        NormalizedStemKey(sidecarModel, a, sizeof(a));
-        NormalizedStemKey(model, b, sizeof(b));
-        return a[0] && b[0] && std::strcmp(a, b) == 0;
-    }
-
-    static uint32_t ParseSidecarSlot(const char* slot) noexcept
-    {
-        if (!slot || !*slot) return static_cast<uint32_t>(-1);
-        uint32_t numeric = 0;
-        if (ParseU32(slot, &numeric) && numeric < 14) return numeric;
-
-        if (StartsWithCI(slot, "Head")) return 0;
-        if (StartsWithCI(slot, "Shoulder")) return 1;
-        if (StartsWithCI(slot, "Shirt")) return 2;
-        if (StartsWithCI(slot, "Chest") || StartsWithCI(slot, "Robe")) return 3;
-        if (StartsWithCI(slot, "Waist") || StartsWithCI(slot, "Belt")) return 4;
-        if (StartsWithCI(slot, "Leg") || StartsWithCI(slot, "Pant")) return 5;
-        if (StartsWithCI(slot, "Foot") || StartsWithCI(slot, "Feet") || StartsWithCI(slot, "Boot")) return 6;
-        if (StartsWithCI(slot, "Bracer") || StartsWithCI(slot, "Wrist")) return 7;
-        if (StartsWithCI(slot, "Glove") || StartsWithCI(slot, "Hand")) return 8;
-        if (StartsWithCI(slot, "Cape") || StartsWithCI(slot, "Back") || StartsWithCI(slot, "Cloak")) return 9;
-        if (StartsWithCI(slot, "Tabard")) return 10;
-        // Weapon slots. Bare "Weapon" is intentionally left unmapped (returns -1, i.e.
-        // "any slot") since a display ID is normally only ever equipped in one weapon
-        // slot anyway; use the specific names below when a display can appear in more
-        // than one hand (e.g. a shield display that could be Offhand vs. Ranged).
-        if (StartsWithCI(slot, "MainHand") || StartsWithCI(slot, "Main")) return 15;
-        if (StartsWithCI(slot, "OffHand") || StartsWithCI(slot, "Off") || StartsWithCI(slot, "Shield")) return 16;
-        if (StartsWithCI(slot, "Ranged") || StartsWithCI(slot, "Bow") || StartsWithCI(slot, "Gun")
-            || StartsWithCI(slot, "Quiver") || StartsWithCI(slot, "Ammo")) return 17;
-        return static_cast<uint32_t>(-1);
-    }
-
-    static uint32_t ModelFlagsForSuffixPolicy(const char* policy) noexcept
-    {
-        if (policy && (StartsWithCI(policy, "DBC") || StartsWithCI(policy, "Slot"))) return 0xffffffffu;
-        if (!policy || !*policy || StartsWithCI(policy, "Exact")) return 0x2 | 0x4;
-        if (StartsWithCI(policy, "None")) return 0x2 | 0x4;
-        if (StartsWithCI(policy, "Retail")) return 0x40;
-        if (StartsWithCI(policy, "New")) return 0x40;
-        if (StartsWithCI(policy, "Legacy")) return 0;
-        if (StartsWithCI(policy, "Race")) return 0;
-        return 0x2 | 0x4;
-    }
-
-    static uint32_t TextureFlagsForPolicy(const char* policy) noexcept
-    {
-        if (policy && (StartsWithCI(policy, "DBC") || StartsWithCI(policy, "Slot"))) return 0xffffffffu;
-        if (!policy || !*policy || StartsWithCI(policy, "Exact")) return 0;
-        if (StartsWithCI(policy, "None")) return 0;
-        if (StartsWithCI(policy, "Retail")) return 0x8 | 0x10 | 0x40;
-        if (StartsWithCI(policy, "New")) return 0x8 | 0x10 | 0x40;
-        if (StartsWithCI(policy, "Legacy")) return 0x8 | 0x10;
-        if (StartsWithCI(policy, "Race")) return 0x8 | 0x10;
-        return 0;
     }
 
     static void ParseAttachField(const char* start, const char* end,
@@ -848,438 +379,10 @@ namespace wxl::scripts::equipextension
         }
     }
 
-    static bool Icon2FieldHasValue(const char* icon2str, uint32_t fieldIndex)
-    {
-        if (!icon2str) return false;
-        const char* start = icon2str;
-        for (uint32_t i = 0; i < fieldIndex; ++i)
-        {
-            while (*start && *start != ':') ++start;
-            if (*start != ':') return false;
-            ++start;
-        }
-        const char* end = start;
-        while (*end && *end != ':') ++end;
-        return end > start;
-    }
-
-    static bool StartsWithCI(const char* s, const char* prefix) noexcept
-    {
-        if (!s || !prefix) return false;
-        while (*prefix)
-        {
-            char a = *s++;
-            char b = *prefix++;
-            if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
-            if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
-            if (a != b) return false;
-        }
-        return true;
-    }
-
-    static bool ContainsCI(const char* s, const char* needle) noexcept
-    {
-        if (!s || !needle || !*needle) return false;
-        for (const char* p = s; *p; ++p)
-        {
-            const char* a = p;
-            const char* b = needle;
-            while (*a && *b)
-            {
-                char ca = *a++;
-                char cb = *b++;
-                if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
-                if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb - 'A' + 'a');
-                if (ca != cb) break;
-            }
-            if (!*b) return true;
-        }
-        return false;
-    }
-
-    static bool IsKnownObjectComponentFolder(const char* folder, size_t len) noexcept
-    {
-        static const char* kFolders[] = {
-            "Head", "Shoulder", "Shirt", "Chest", "Waist", "Leg", "Foot",
-            "Bracer", "Glove", "Cape", "Tabard", "Collections", "Weapon",
-        };
-
-        for (const char* known : kFolders)
-        {
-            size_t knownLen = std::strlen(known);
-            if (knownLen != len) continue;
-
-            bool match = true;
-            for (size_t i = 0; i < len; ++i)
-            {
-                char a = folder[i];
-                char b = known[i];
-                if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
-                if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
-                if (a != b)
-                {
-                    match = false;
-                    break;
-                }
-            }
-            if (match) return true;
-        }
-        return false;
-    }
-
-    static const char* InferObjectComponentFolder(const char* name, bool isCollection,
-                                                  const char* customFolder,
-                                                  const char* slotFolder) noexcept
-    {
-        if (customFolder && *customFolder) return customFolder;
-        if (isCollection) return "Collections";
-        if (StartsWithCI(name, "lshoulder_") || StartsWithCI(name, "rshoulder_") ||
-            StartsWithCI(name, "shoulder_") || ContainsCI(name, "_shoulder_l") ||
-            ContainsCI(name, "_shoulder_r"))
-            return "Shoulder";
-        if (StartsWithCI(name, "cape_")) return "Cape";
-        if (StartsWithCI(name, "tabard_")) return "Tabard";
-        return slotFolder;
-    }
-
-    static uint32_t InferObjectComponentAttach(const char* name, bool isCollection,
-                                               bool explicitAttach,
-                                               uint32_t attach) noexcept
-    {
-        if (explicitAttach || isCollection) return attach;
-        if (StartsWithCI(name, "lshoulder_") || ContainsCI(name, "_shoulder_l")) return 6;
-        if (StartsWithCI(name, "rshoulder_") || ContainsCI(name, "_shoulder_r")) return 5;
-        if (StartsWithCI(name, "collections_"))
-        {
-            if (ContainsCI(name, "_shoulder_l")) return 6;
-            if (ContainsCI(name, "_shoulder_r")) return 5;
-            if (StartsWithCI(name, "collections_belt_") || ContainsCI(name, "_belt")) return 53;
-        }
-        if (StartsWithCI(name, "cape_")) return 12;
-        if (StartsWithCI(name, "tabard_")) return 34;
-        return attach;
-    }
-
-    static bool SlotAllowsNormalObjectModel(uint32_t modelSlot) noexcept
-    {
-        switch (modelSlot)
-        {
-            case 0:  // Head
-            case 1:  // Shoulder
-            case 4:  // Waist / 3D belts
-            case 9:  // Back/cape
-            case 10: // Tabard
-            case 15: // MainHand
-            case 16: // OffHand
-            case 17: // Ranged
-                return true;
-            default:
-                return false;
-        }
-    }
-
-    static bool IsCollectionObjectPath(const char* path) noexcept
-    {
-        return ContainsCI(path, "objectcomponents\\collections\\") ||
-               ContainsCI(path, "objectcomponents/collections/");
-    }
-
-    static bool IsCollectionGloveBodyModel(uint32_t modelSlot, const char* stem) noexcept
-    {
-        return modelSlot == 8 && stem && ContainsCI(stem, "_glove");
-    }
-
-    static bool NeedsVirtualModel(const AttachEntry& e) noexcept
-    {
-        return e.matTexBuf[0] ||
-               e.geoFilter.count > 0 ||
-               (e.texBuf[0] && IsCollectionObjectPath(e.keyBuf));
-    }
-
-    static bool IsCollectionEntry(const AttachEntry& e) noexcept
-    {
-        return e.geoFilter.count > 0 || IsCollectionObjectPath(e.keyBuf);
-    }
-
-    static bool ShouldDetachDefaultAttachPoints(const AttachEntry& e) noexcept
-    {
-        if (e.equipSlot >= 11) return false;
-        if (e.equipSlot == 8 && e.attachId == kCollectionAttach) return false;
-        return true;
-    }
-
-    static void AnalyzeModelList(const char* list, bool* hasCollection, bool* hasNormal)
-    {
-        char part[264] = {};
-        for (uint32_t idx = 0; idx < 16; ++idx)
-        {
-            if (!CopyListPart(list, idx, part, sizeof(part))) break;
-            if (!part[0]) continue;
-            if (std::strchr(part, ':')) *hasCollection = true;
-            else                        *hasNormal = true;
-        }
-    }
-
-    static bool ReadSidecarLines(const char* path, std::vector<std::string>& lines)
-    {
-        lines.clear();
-        if (!path || !*path) return false;
-
-        if (FILE* f = std::fopen(path, "rb"))
-        {
-            char line[4096];
-            while (std::fgets(line, sizeof(line), f))
-                lines.emplace_back(line);
-            std::fclose(f);
-            return !lines.empty();
-        }
-
-        namespace io    = wxl::game::io;
-        namespace iooff = wxl::offsets::engine::io;
-
-        void* handle = nullptr;
-        if (!io::FileOpen(path, iooff::kOpenWholeFile, &handle) || !handle)
-            return false;
-
-        uint32_t sizeHigh = 0;
-        const uint32_t size = io::FileSize(handle, &sizeHigh);
-        std::string bytes;
-        bool ok = false;
-        if (size > 0 && sizeHigh == 0)
-        {
-            bytes.resize(size);
-            uint32_t got = 0;
-            io::FileRead(handle, &bytes[0], size, &got);
-            ok = (got == size);
-        }
-        io::FileClose(handle);
-        if (!ok) return false;
-
-        size_t start = 0;
-        for (size_t i = 0; i <= bytes.size(); ++i)
-        {
-            if (i != bytes.size() && bytes[i] != '\n') continue;
-            std::string line = bytes.substr(start, i - start);
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            lines.push_back(line);
-            start = i + 1;
-        }
-        return !lines.empty();
-    }
-
-    static void LoadSidecarFile(const char* path)
-    {
-        std::vector<std::string> lines;
-        if (!ReadSidecarLines(path, lines)) return;
-
-        const std::vector<std::string> header = ParseCsvLine(lines[0].c_str());
-        const int cDisplay = FindCsvColumn(header, "DisplayID");
-        const int cSlot = FindCsvColumn(header, "Slot");
-        int cModel = FindCsvColumn(header, "Model");
-        if (cModel < 0) cModel = FindCsvColumn(header, "ModelStem");
-        if (cModel < 0) cModel = FindCsvColumn(header, "ModelName");
-        int cTexture = FindCsvColumn(header, "Texture");
-        if (cTexture < 0) cTexture = FindCsvColumn(header, "TextureStem");
-        if (cTexture < 0) cTexture = FindCsvColumn(header, "ModelTexture");
-        const int cFolder = FindCsvColumn(header, "Folder");
-        const int cGeosets = FindCsvColumn(header, "Geosets");
-        const int cAttach = FindCsvColumn(header, "Attach");
-        const int cSuffixPolicy = FindCsvColumn(header, "SuffixPolicy");
-        const int cTexturePolicy = FindCsvColumn(header, "TexturePolicy");
-        const int cFlags = FindCsvColumn(header, "Flags");
-
-        if (cDisplay < 0 || cModel < 0)
-        {
-            EquipLog("sidecar '%s': missing DisplayID or Model column", path);
-            return;
-        }
-
-        uint32_t loaded = 0;
-        for (size_t lineIndex = 1; lineIndex < lines.size(); ++lineIndex)
-        {
-            if (lines[lineIndex].empty()) continue;
-            const std::vector<std::string> row = ParseCsvLine(lines[lineIndex].c_str());
-            uint32_t displayId = 0;
-            if (!ParseU32(CsvField(row, cDisplay), &displayId) || displayId == 0) continue;
-
-            SidecarModelEntry e = {};
-            e.modelSlot = ParseSidecarSlot(CsvField(row, cSlot));
-            e.modelFlags = ModelFlagsForSuffixPolicy(CsvField(row, cSuffixPolicy));
-            e.textureFlags = TextureFlagsForPolicy(CsvField(row, cTexturePolicy));
-
-            uint32_t attach = static_cast<uint32_t>(-1);
-            if (ParseU32(CsvField(row, cAttach), &attach)) e.attachId = attach;
-
-            uint32_t extraFlags = 0;
-            if (ParseU32(CsvField(row, cFlags), &extraFlags)) e.modelFlags |= extraFlags;
-
-            CopyString(e.folder, sizeof(e.folder), CsvField(row, cFolder));
-            CopyString(e.model, sizeof(e.model), CsvField(row, cModel));
-            CopyString(e.texture, sizeof(e.texture), CsvField(row, cTexture));
-
-            char* colon = std::strchr(e.model, ':');
-            if (colon)
-            {
-                *colon = '\0';
-                e.geoFilter = ParseGeosetFilter(colon + 1);
-            }
-            const char* geosets = CsvField(row, cGeosets);
-            if (geosets && *geosets) e.geoFilter = ParseGeosetFilter(geosets);
-            if (!e.model[0]) continue;
-
-            g_sidecarModels[displayId].push_back(e);
-            ++loaded;
-        }
-
-        if (loaded)
-            EquipLog("sidecar loaded '%s' rows=%u", path, loaded);
-    }
-
-    static void LoadMaterialSidecarFile(const char* path)
-    {
-        std::vector<std::string> lines;
-        if (!ReadSidecarLines(path, lines)) return;
-
-        const std::vector<std::string> header = ParseCsvLine(lines[0].c_str());
-        const int cDisplay = FindCsvColumn(header, "DisplayID");
-        const int cModelIndex = FindCsvColumn(header, "ModelIndex");
-        const int cModelColumn = FindCsvColumn(header, "ModelColumn");
-        const int cModel = FindCsvColumn(header, "Model");
-        const int cLayer = FindCsvColumn(header, "Layer");
-        const int cTextureType = FindCsvColumn(header, "TextureType");
-        const int cFolder = FindCsvColumn(header, "Folder");
-        const int cTexture = FindCsvColumn(header, "Texture");
-        const int cSkinSectionIds = FindCsvColumn(header, "SkinSectionIDs");
-        const int cBatchIndexes = FindCsvColumn(header, "BatchIndexes");
-        const int cTargetSkinSectionIds = FindCsvColumn(header, "TargetSkinSectionIDs");
-        const int cTargetBatchIndexes = FindCsvColumn(header, "TargetBatchIndexes");
-        const int cTargetMode = FindCsvColumn(header, "TargetMode");
-
-        if (cDisplay < 0 || cLayer < 0 || cTexture < 0)
-        {
-            EquipLog("material sidecar '%s': missing DisplayID, Layer, or Texture column", path);
-            return;
-        }
-
-        uint32_t loaded = 0;
-        for (size_t lineIndex = 1; lineIndex < lines.size(); ++lineIndex)
-        {
-            if (lines[lineIndex].empty()) continue;
-            const std::vector<std::string> row = ParseCsvLine(lines[lineIndex].c_str());
-            uint32_t displayId = 0;
-            if (!ParseU32(CsvField(row, cDisplay), &displayId) || displayId == 0) continue;
-
-            SidecarMaterialEntry e = {};
-            ParseU32(CsvField(row, cModelIndex), &e.modelIndex);
-            e.modelColumn = ParseModelColumn(CsvField(row, cModelColumn));
-            if (e.modelColumn == static_cast<uint32_t>(-1))
-                e.modelColumn = ParseModelColumn(CsvField(row, cModelIndex));
-            if (!ParseU32(CsvField(row, cLayer), &e.layer) || e.layer > 15) continue;
-            if (cTextureType >= 0)
-                ParseU32(CsvField(row, cTextureType), &e.textureType);
-
-            CopyString(e.folder, sizeof(e.folder), CsvField(row, cFolder));
-            CopyString(e.model, sizeof(e.model), CsvField(row, cModel));
-            CopyString(e.texture, sizeof(e.texture), CsvField(row, cTexture));
-            CopyString(e.skinSectionIds, sizeof(e.skinSectionIds), CsvField(row, cSkinSectionIds));
-            CopyString(e.batchIndexes, sizeof(e.batchIndexes), CsvField(row, cBatchIndexes));
-            CopyString(e.targetSkinSectionIds, sizeof(e.targetSkinSectionIds), CsvField(row, cTargetSkinSectionIds));
-            CopyString(e.targetBatchIndexes, sizeof(e.targetBatchIndexes), CsvField(row, cTargetBatchIndexes));
-            CopyString(e.targetMode, sizeof(e.targetMode), CsvField(row, cTargetMode));
-            if (!e.texture[0]) continue;
-
-            g_sidecarMaterials[displayId].push_back(e);
-            ++loaded;
-        }
-
-        if (loaded)
-            EquipLog("material sidecar loaded '%s' rows=%u", path, loaded);
-    }
-
-    // WXLItemEntryDisplay.csv columns: ItemEntry, DisplayID. Both required; malformed or duplicate
-    // rows for the same ItemEntry keep the first value seen and log the collision.
-    static void LoadItemDisplaySidecarFile(const char* path)
-    {
-        std::vector<std::string> lines;
-        if (!ReadSidecarLines(path, lines)) return;
-
-        const std::vector<std::string> header = ParseCsvLine(lines[0].c_str());
-        const int cEntry = FindCsvColumn(header, "ItemEntry");
-        int cDisplay = FindCsvColumn(header, "DisplayID");
-        if (cDisplay < 0) cDisplay = FindCsvColumn(header, "DisplayId");
-        if (cEntry < 0 || cDisplay < 0)
-        {
-            EquipLog("item-display sidecar '%s': missing ItemEntry or DisplayID column", path);
-            return;
-        }
-
-        uint32_t loaded = 0;
-        for (size_t lineIndex = 1; lineIndex < lines.size(); ++lineIndex)
-        {
-            if (lines[lineIndex].empty()) continue;
-            const std::vector<std::string> row = ParseCsvLine(lines[lineIndex].c_str());
-            uint32_t itemEntry = 0, displayId = 0;
-            if (!ParseU32(CsvField(row, cEntry), &itemEntry) || itemEntry == 0) continue;
-            if (!ParseU32(CsvField(row, cDisplay), &displayId) || displayId == 0) continue;
-
-            auto ins = g_sidecarItemDisplay.emplace(itemEntry, displayId);
-            if (!ins.second && ins.first->second != displayId)
-            {
-                EquipLog("item-display sidecar '%s': itemEntry=%u already mapped to displayId=%u, "
-                         "ignoring duplicate row displayId=%u", path, itemEntry, ins.first->second, displayId);
-                continue;
-            }
-            ++loaded;
-        }
-
-        if (loaded)
-            EquipLog("item-display sidecar loaded '%s' rows=%u", path, loaded);
-    }
-
-    static void LoadSidecarModels()
-    {
-        if (g_sidecarLoaded) return;
-        g_sidecarLoaded = true;
-
-        LoadSidecarFile("WXLItemDisplayModels.csv");
-        LoadSidecarFile("DBFilesClient\\WXLItemDisplayModels.csv");
-        LoadMaterialSidecarFile("WXLItemDisplayModelMaterials.csv");
-        LoadMaterialSidecarFile("DBFilesClient\\WXLItemDisplayModelMaterials.csv");
-        LoadItemDisplaySidecarFile("WXLItemEntryDisplay.csv");
-        LoadItemDisplaySidecarFile("DBFilesClient\\WXLItemEntryDisplay.csv");
-
-        WIN32_FIND_DATAA fd = {};
-        HANDLE h = FindFirstFileA("Data\\*.MPQ", &fd);
-        if (h != INVALID_HANDLE_VALUE)
-        {
-            do
-            {
-                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
-                std::string path = "Data\\";
-                path += fd.cFileName;
-                path += "\\DBFilesClient\\WXLItemDisplayModels.csv";
-                LoadSidecarFile(path.c_str());
-                path = "Data\\";
-                path += fd.cFileName;
-                path += "\\DBFilesClient\\WXLItemDisplayModelMaterials.csv";
-                LoadMaterialSidecarFile(path.c_str());
-                path = "Data\\";
-                path += fd.cFileName;
-                path += "\\DBFilesClient\\WXLItemEntryDisplay.csv";
-                LoadItemDisplaySidecarFile(path.c_str());
-            }
-            while (FindNextFileA(h, &fd));
-            FindClose(h);
-        }
-
-        EquipLog("sidecar table ready: displays=%zu materialDisplays=%zu itemEntryDisplays=%zu",
-                 g_sidecarModels.size(), g_sidecarMaterials.size(), g_sidecarItemDisplay.size());
-    }
-
     // ─── Path builders ────────────────────────────────────────────────────────────
 
     // Builds the virtual M2 path: "Item\ObjectComponents\<folder>\[<stem>\]<stem>_<race>[_]<gender>.mdx"
-    // Folder priority: customFolder > collection/cape stem inference > slotFolder.
+    // Folder priority: customFolder > (isCollection ? "Collections" : slotFolder).
     // flags: 0x2=no gender, 0x4=no race, 0x20=subfolder, 0x40=new _Hu_F underscore between race+gender.
     static void BuildSlotPath(char* buf, const char* modelName,
                                const char* raceCode, const char* genderStr,
@@ -1291,7 +394,9 @@ namespace wxl::scripts::equipextension
         bool subFolder    = (flags & 0x20) != 0;
         bool newSuffix    = (flags & 0x40) != 0;
 
-        const char* folder = InferObjectComponentFolder(modelName, isCollection, customFolder, slotFolder);
+        const char* folder = slotFolder;
+        if (customFolder && *customFolder) folder = customFolder;
+        else if (isCollection)             folder = "Collections";
 
         char* p = buf;
         for (const char* s = "Item\\ObjectComponents\\"; *s; ) *p++ = *s++;
@@ -1335,25 +440,11 @@ namespace wxl::scripts::equipextension
         bool subFolder    = (flags & 0x20) != 0;
         bool newSuffix    = (flags & 0x40) != 0;
 
-        char explicitFolder[32] = {};
-        const char* texStem = texName;
-        for (const char* s = texName; *s; ++s)
-        {
-            if (*s != '\\' && *s != '/') continue;
-            size_t folderLen = static_cast<size_t>(s - texName);
-            if (folderLen > 0 && folderLen < sizeof(explicitFolder)
-                && IsKnownObjectComponentFolder(texName, folderLen))
-            {
-                std::memcpy(explicitFolder, texName, folderLen);
-                explicitFolder[folderLen] = '\0';
-                texStem = s + 1;
-            }
-            break;
-        }
+        const char* folder = slotFolder;
+        if (customFolder && *customFolder) folder = customFolder;
+        else if (isCollection)             folder = "Collections";
 
-        const char* subBase = (modelStem && *modelStem) ? modelStem : texStem;
-        const char* folder = InferObjectComponentFolder(subBase, isCollection, customFolder, slotFolder);
-        if (explicitFolder[0]) folder = explicitFolder;
+        const char* subBase = (modelStem && *modelStem) ? modelStem : texName;
         size_t subBaseLen = std::strlen(subBase);
         for (const char* s = subBase; *s; s++)
             if (*s == '.') { subBaseLen = static_cast<size_t>(s - subBase); break; }
@@ -1368,7 +459,7 @@ namespace wxl::scripts::equipextension
             for (size_t i = 0; i < subBaseLen; ++i) *p++ = subBase[i];
             *p++ = '\\';
         }
-        for (const char* s = texStem; *s; ) *p++ = *s++;
+        for (const char* s = texName; *s; ) *p++ = *s++;
         if (appendRace || appendGender)
         {
             *p++ = '_';
@@ -1380,233 +471,6 @@ namespace wxl::scripts::equipextension
         std::strncpy(buf, tmp, bufSz - 1);
         buf[bufSz - 1] = '\0';
     }
-
-    static bool MaterialEntryMatches(const SidecarMaterialEntry& e,
-                                     uint32_t modelColumn,
-                                     uint32_t partIndex,
-                                     const char* modelName) noexcept
-    {
-        const bool hasModelName = e.model[0] != '\0';
-        if (hasModelName && !ModelStemMatches(e.model, modelName)) return false;
-        if (!hasModelName &&
-            e.modelColumn != static_cast<uint32_t>(-1) &&
-            e.modelColumn != modelColumn)
-            return false;
-        if (hasModelName &&
-            modelColumn != static_cast<uint32_t>(-1) &&
-            e.modelColumn != static_cast<uint32_t>(-1) &&
-            e.modelColumn != modelColumn)
-            return false;
-
-        if (!hasModelName && e.modelColumn == static_cast<uint32_t>(-1) &&
-            e.modelIndex != static_cast<uint32_t>(-1))
-        {
-            const bool columnKnown = modelColumn != static_cast<uint32_t>(-1);
-            const bool columnMatch = columnKnown &&
-                (e.modelIndex == modelColumn || e.modelIndex == modelColumn + 1);
-            const bool partMatch = e.modelIndex == partIndex || e.modelIndex == partIndex + 1;
-            if (!columnMatch && !partMatch)
-                return false;
-        }
-
-        return e.layer != static_cast<uint32_t>(-1) && e.texture[0];
-    }
-
-    static const char* FirstNonEmpty(const char* a, const char* b) noexcept
-    {
-        return (a && *a) ? a : ((b && *b) ? b : "");
-    }
-
-    static bool IsNormalHeadShoulderEdgeFadeMaterial(bool isCollection,
-                                                     const char* slotFolder,
-                                                     const char* modelName,
-                                                     const SidecarMaterialEntry& m) noexcept
-    {
-        if (isCollection || m.textureType != 3) return false;
-        return ContainsCI(slotFolder, "Head") ||
-               ContainsCI(slotFolder, "Shoulder") ||
-               ContainsCI(modelName, "helm_") ||
-               ContainsCI(modelName, "shoulder_");
-    }
-
-    static bool HasTargetedMaterialRows(uint32_t displayId,
-                                        uint32_t modelColumn,
-                                        uint32_t partIndex,
-                                        const char* modelName,
-                                        const char* slotFolder,
-                                        bool isCollection) noexcept
-    {
-        auto it = g_sidecarMaterials.find(displayId);
-        if (it == g_sidecarMaterials.end()) return false;
-        for (const SidecarMaterialEntry& m : it->second)
-        {
-            if (!MaterialEntryMatches(m, modelColumn, partIndex, modelName)) continue;
-            const bool edgeFadeHide =
-                IsNormalHeadShoulderEdgeFadeMaterial(isCollection, slotFolder, modelName, m);
-            const bool hideMode = edgeFadeHide ||
-                                  ContainsCI(m.targetMode, "Hide") ||
-                                  StartsWithCI(m.texture, "__hide__") ||
-                                  StartsWithCI(m.texture, "hide");
-            const bool slotTargetMode = ContainsCI(m.targetMode, "SlotGeosets");
-            const bool hasTargets =
-                m.targetBatchIndexes[0] || m.targetSkinSectionIds[0] ||
-                (slotTargetMode && (m.batchIndexes[0] || m.skinSectionIds[0]));
-            if (!hasTargets && !edgeFadeHide) continue;
-            if (!isCollection && !hideMode && m.layer == 0 && m.textureType == 2) continue;
-            return true;
-        }
-        return false;
-    }
-
-    static void BuildMaterialPatchSpec(char* out, size_t outSz,
-                                       uint32_t displayId,
-                                       uint32_t modelColumn,
-                                       uint32_t partIndex,
-                                       const char* modelName,
-                                       const char* raceCode,
-                                       const char* genderStr,
-                                       const char* slotFolder,
-                                       bool isCollection,
-                                       const char* customFolder,
-                                       const char* modelStem)
-    {
-        if (!out || outSz == 0) return;
-        out[0] = '\0';
-
-        auto it = g_sidecarMaterials.find(displayId);
-        if (it == g_sidecarMaterials.end()) return;
-        if (!HasTargetedMaterialRows(displayId, modelColumn, partIndex, modelName,
-                                     slotFolder, isCollection)) return;
-
-        size_t used = 0;
-        for (const SidecarMaterialEntry& m : it->second)
-        {
-            if (!MaterialEntryMatches(m, modelColumn, partIndex, modelName)) continue;
-            const bool edgeFadeHide =
-                IsNormalHeadShoulderEdgeFadeMaterial(isCollection, slotFolder, modelName, m);
-            const bool hideMode = edgeFadeHide ||
-                                  ContainsCI(m.targetMode, "Hide") ||
-                                  StartsWithCI(m.texture, "__hide__") ||
-                                  StartsWithCI(m.texture, "hide");
-            if (!isCollection && !hideMode && m.layer == 0 && m.textureType == 2) continue;
-
-            const bool slotTargetMode = ContainsCI(m.targetMode, "SlotGeosets");
-            const bool collectionSkinMapTargets =
-                isCollection && m.batchIndexes[0] && !edgeFadeHide;
-            const char* targetBatches = collectionSkinMapTargets
-                ? m.batchIndexes
-                : FirstNonEmpty(m.targetBatchIndexes, slotTargetMode ? m.batchIndexes : "");
-            const char* targetSections = collectionSkinMapTargets
-                ? ""
-                : FirstNonEmpty(m.targetSkinSectionIds, slotTargetMode ? m.skinSectionIds : "");
-            if (!targetBatches[0] && !targetSections[0] && !edgeFadeHide) continue;
-
-            char texPath[264] = {};
-            if (edgeFadeHide)
-            {
-                std::strncpy(texPath, "__hide__edgefade", sizeof(texPath) - 1);
-                texPath[sizeof(texPath) - 1] = '\0';
-            }
-            else if (hideMode)
-            {
-                std::strncpy(texPath, "__hide__", sizeof(texPath) - 1);
-                texPath[sizeof(texPath) - 1] = '\0';
-            }
-            else
-            {
-                const char* folder = m.folder[0] ? m.folder : customFolder;
-                BuildTexPath(texPath, sizeof(texPath), m.texture, raceCode, genderStr, 0,
-                             slotFolder, isCollection, folder, modelStem);
-            }
-            if (!texPath[0]) continue;
-
-            char item[768];
-            const uint32_t textureType =
-                m.textureType == static_cast<uint32_t>(-1) ? 0xffffffffu : m.textureType;
-            int n = std::snprintf(item, sizeof(item), "%s%u:%u:%s:%s=%s",
-                                  used ? "|" : "", m.layer, textureType,
-                                  targetBatches, targetSections, texPath);
-            if (n <= 0) continue;
-            const size_t len = static_cast<size_t>(n);
-            if (len >= sizeof(item) || used + len >= outSz) break;
-            std::memcpy(out + used, item, len);
-            used += len;
-            out[used] = '\0';
-        }
-    }
-
-static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
-                                                 uint32_t displayId,
-                                                 uint32_t modelColumn,
-                                                 uint32_t partIndex,
-                                                 const char* modelName,
-                                                 const char* raceCode,
-                                                 const char* genderStr,
-                                                 const char* slotFolder,
-                                                 bool isCollection,
-                                                 const char* customFolder,
-                                                 const char* modelStem)
-{
-    if (!out || outSz == 0) return;
-    out[0] = '\0';
-    auto it = g_sidecarMaterials.find(displayId);
-    if (it == g_sidecarMaterials.end()) return;
-
-    // normalize stem
-    std::string normStem;
-    if (modelStem && *modelStem) {
-        normStem = modelStem;
-        auto p = normStem.find_last_of("\\/");
-        if (p != std::string::npos) normStem = normStem.substr(p + 1);
-        p = normStem.find_last_of('.');
-        if (p != std::string::npos) normStem = normStem.substr(0, p);
-    }
-
-    size_t used = 0;
-    for (const SidecarMaterialEntry& m : it->second)
-    {
-        // prefer explicit match, but allow stem match
-        bool matMatch = MaterialEntryMatches(m, modelColumn, partIndex, modelName);
-        bool stemMatch = false;
-        if (m.model[0] && !normStem.empty()) {
-            std::string mstem = m.model;
-            auto p = mstem.find_last_of("\\/");
-            if (p != std::string::npos) mstem = mstem.substr(p + 1);
-            p = mstem.find_last_of('.');
-            if (p != std::string::npos) mstem = mstem.substr(0, p);
-            stemMatch = (_stricmp(mstem.c_str(), normStem.c_str()) == 0);
-        }
-        if (!matMatch && !stemMatch) continue;
-        if (!m.texture[0]) continue;
-
-        // accept SkinMapOnly; use batchIndexes as fallback target if targetBatchIndexes empty
-        const char* targetBatches = FirstNonEmpty(m.targetBatchIndexes, m.batchIndexes);
-        const char* targetSections = FirstNonEmpty(m.targetSkinSectionIds, m.skinSectionIds);
-
-        // build tex path using normalized stem
-        char texPath[264] = {};
-        const char* folder = m.folder[0] ? m.folder : customFolder;
-        BuildTexPath(texPath, sizeof(texPath), m.texture, raceCode, genderStr, 0,
-                     slotFolder, isCollection, folder, normStem.c_str());
-        if (!texPath[0]) continue;
-
-        const uint32_t textureType = m.textureType == static_cast<uint32_t>(-1) ? 0xffffffffu : m.textureType;
-        char item[768];
-        int n = std::snprintf(item, sizeof(item), "%s%u:%u:%s:%s=%s",
-                              used ? "|" : "", m.layer, textureType,
-                              targetBatches ? targetBatches : "", targetSections ? targetSections : "", texPath);
-        if (n <= 0) continue;
-        const size_t len = static_cast<size_t>(n);
-        if (len >= sizeof(item) || used + len >= outSz) break;
-        std::memcpy(out + used, item, len);
-        used += len;
-        out[used] = '\0';
-
-        EquipLog("equip-extension: weapon fallback matched display=%u model='%s' texture='%s' layer=%u",
-                 displayId, m.model, m.texture, m.layer);
-    }
-}
-
 
     // ─── Geoset filter ────────────────────────────────────────────────────────────
 
@@ -1633,24 +497,19 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
                 uint16_t lvl   = skin->submeshes[si].level;
                 uint16_t start16 = skin->submeshes[si].indexStart;
                 uint16_t count16 = skin->submeshes[si].indexCount;
-                bool visible = false;
-                for (uint32_t fi = 0; fi < filter.count; ++fi)
-                    if (filter.ids[fi] == secId) { visible = true; break; }
+                // skinSectionId=0 is the base/untagged mesh; always keep it.
+                bool visible = (secId == 0);
+                if (!visible)
+                    for (uint32_t fi = 0; fi < filter.count; ++fi)
+                        if (filter.ids[fi] == secId) { visible = true; break; }
                 EquipLog("    submesh[%u]: skinSectionId=%u level=%u indexStart=%u indexCount=%u -> %s",
                          si, (uint32_t)secId, (uint32_t)lvl, (uint32_t)start16, (uint32_t)count16,
                          visible ? "KEEP" : "ZERO");
                 if (!visible)
                 {
+                    uint32_t start = start16;
                     uint32_t count = count16;
-                    if (count == 0) continue;
-
-                    uint32_t start = (static_cast<uint32_t>(lvl) << 16) | start16;
-                    if (start > skin->indexCount || count > skin->indexCount - start)
-                    {
-                        start = start16;
-                        if (start > skin->indexCount || count > skin->indexCount - start) continue;
-                    }
-
+                    if (count == 0 || start + count > skin->indexCount) continue;
                     std::memset(skin->indices + start, 0, count * sizeof(uint16_t));
                 }
             }
@@ -1721,17 +580,8 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
         EquipLog("  RebuildAllModels: %zu entries, subObj=0x%p owner28=0x%p",
                  entries.size(), subObj, owner28);
 
-        // Reset all state tied to the previous render context.
-        for (auto& e : entries)
-        {
-            e.renderCtx = nullptr;
-            e.subObj = subObj;
-            e.boneRemap = {};
-            e.perFrameLogged = false;
-            e.charSweepApplied = false;
-            e.bbpLogDone = false;
-            e.cloneBbpLogDone = false;
-        }
+        // Reset all cached render_ctxes, stamp current subObj, reset per-frame log flag.
+        for (auto& e : entries) { e.renderCtx = nullptr; e.subObj = subObj; e.perFrameLogged = false; }
 
         // Pre-phase: build virtual paths for collection entries and populate the serve table.
         // Each unique (keyBuf, attachId, texBuf) collection group gets one merged geoset filter and one
@@ -1741,13 +591,15 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
         for (size_t i = 0; i < entries.size(); ++i)
         {
             AttachEntry& e = entries[i];
-            if (!NeedsVirtualModel(e)) continue;
+            if (e.geoFilter.count == 0) continue;
             // Skip if a sibling already processed this (keyBuf, attachId, texBuf) group.
             bool done = false;
             for (size_t j = 0; j < i; ++j)
             {
                 AttachEntry& prev = entries[j];
-                if (NeedsVirtualModel(prev) && SameAttachModelGroup(prev, e)) { done = true; break; }
+                if (prev.geoFilter.count > 0 && prev.attachId == e.attachId &&
+                    std::strcmp(prev.keyBuf, e.keyBuf) == 0 &&
+                    std::strcmp(prev.texBuf,  e.texBuf)  == 0) { done = true; break; }
             }
             if (done) continue;
 
@@ -1756,7 +608,9 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
             uint16_t mergedIds[16]; uint32_t mergedCount = 0;
             for (auto& e2 : entries)
             {
-                if (!SameAttachModelGroup(e2, e)) continue;
+                if (e2.geoFilter.count == 0 || e2.attachId != e.attachId ||
+                    std::strcmp(e2.keyBuf, e.keyBuf) != 0 ||
+                    std::strcmp(e2.texBuf,  e.texBuf)  != 0) continue;
                 for (uint32_t fi = 0; fi < e2.geoFilter.count && mergedCount < 16; ++fi)
                 {
                     bool dup = false;
@@ -1768,21 +622,16 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
 
             // Build the virtual key and ensure bytes are in the serve table.
             char mangled[264];
-            const size_t mangledLen =
-                VPathBuildKey(mangled, sizeof(mangled), cmo, e.keyBuf, mergedIds, mergedCount,
-                              e.texBuf, e.mergeKey, e.matTexBuf);
-            const bool vpathReady = mangledLen != 0 &&
-                VPathPopulate(cmo, e.keyBuf, mergedIds, mergedCount, e.texBuf, e.mergeKey, e.matTexBuf);
-            EquipLog("  VPath: '%s' tex='%s' mat='%s' -> '%s' (merged=%u mergeKey=0x%X)",
-                     e.keyBuf, e.texBuf, e.matTexBuf, vpathReady ? mangled : "(disabled)",
-                     mergedCount, e.mergeKey);
-            if (!vpathReady)
-                continue;
+            VPathBuildKey(mangled, sizeof(mangled), cmo, e.keyBuf, mergedIds, mergedCount, e.texBuf);
+            VPathPopulate(cmo, e.keyBuf, mergedIds, mergedCount, e.texBuf);
+            EquipLog("  VPath: '%s' tex='%s' -> '%s' (merged=%u)", e.keyBuf, e.texBuf, mangled, mergedCount);
 
             // Propagate the mangled key to all entries in this (keyBuf, attachId, texBuf) group.
             for (auto& e2 : entries)
             {
-                if (NeedsVirtualModel(e2) && SameAttachModelGroup(e2, e))
+                if (e2.geoFilter.count > 0 && e2.attachId == e.attachId &&
+                    std::strcmp(e2.keyBuf, e.keyBuf) == 0 &&
+                    std::strcmp(e2.texBuf,  e.texBuf)  == 0)
                     std::memcpy(e2.mangledKeyBuf, mangled, sizeof(e2.mangledKeyBuf));
             }
         }
@@ -1805,7 +654,8 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
             AttachEntry& e = entries[i];
             if (e.renderCtx) continue;  // already set by a sibling
 
-            const char* p1Key = e.mangledKeyBuf[0] ? e.mangledKeyBuf : e.keyBuf;
+            const char* p1Key = (e.geoFilter.count > 0 && e.mangledKeyBuf[0])
+                                 ? e.mangledKeyBuf : e.keyBuf;
             void* rctx = SafeGetRenderCtx(owner28, p1Key);
             EquipLog("  Phase1 GetRenderCtx key='%s' -> 0x%p", p1Key, rctx);
             if (!rctx) continue;
@@ -1814,7 +664,9 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
             for (size_t j = i; j < entries.size(); ++j)
             {
                 AttachEntry& e2 = entries[j];
-                if (!e2.renderCtx && SameAttachModelGroup(e2, e))
+                if (!e2.renderCtx && e2.attachId == e.attachId &&
+                    std::strcmp(e2.keyBuf, e.keyBuf) == 0 &&
+                    std::strcmp(e2.texBuf,  e.texBuf)  == 0)
                     e2.renderCtx = rctx;
             }
         }
@@ -1834,7 +686,7 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
         for (auto& e : entries)
         {
             detachOnce(e.attachId);
-            if (ShouldDetachDefaultAttachPoints(e))
+            if (e.equipSlot < 11)
             {
                 detachOnce(kSlotConfig[e.equipSlot].defAttach1);
                 detachOnce(kSlotConfig[e.equipSlot].defAttach2);
@@ -1853,7 +705,7 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
                 //   (b) Non-collection entry whose Phase1 GetRenderCtx failed: skip.
                 // Loading collection entries are NOT nulled by Phase 2.5; they reach here with a
                 // non-null renderCtx (Phase1's rctx) and fall through to the attach below.
-                if (!NeedsVirtualModel(e)) continue;
+                if (e.geoFilter.count == 0) continue;
                 const char* p3Key = e.mangledKeyBuf[0] ? e.mangledKeyBuf : e.keyBuf;
                 void* rctx = SafeGetRenderCtx(owner28, p3Key);
                 EquipLog("  Phase3[%zu] collection re-acquire key='%s' -> 0x%p", i, p3Key, rctx);
@@ -1862,7 +714,10 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
                 for (size_t j = i + 1; j < entries.size(); ++j)
                 {
                     AttachEntry& e2 = entries[j];
-                    if (!e2.renderCtx && NeedsVirtualModel(e2) && SameAttachModelGroup(e2, e))
+                    if (!e2.renderCtx && e2.geoFilter.count > 0 &&
+                        e2.attachId == e.attachId &&
+                        std::strcmp(e2.keyBuf, e.keyBuf) == 0 &&
+                        std::strcmp(e2.texBuf,  e.texBuf)  == 0)
                         e2.renderCtx = rctx;
                 }
             }
@@ -1872,32 +727,20 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
             for (size_t j = 0; j < i; ++j)
             {
                 AttachEntry& prev = entries[j];
-                if (prev.renderCtx && SameAttachModelGroup(prev, e))
+                if (prev.renderCtx && prev.attachId == e.attachId &&
+                    std::strcmp(prev.keyBuf, e.keyBuf) == 0 &&
+                    std::strcmp(prev.texBuf,  e.texBuf)  == 0)
                 { alreadyAttached = true; break; }
             }
             if (alreadyAttached) continue;
 
             void* rctx = e.renderCtx;
-            bool isCollection = IsCollectionEntry(e);
+            bool isCollection = (e.geoFilter.count > 0);
 
             if (e.texBuf[0])
             {
                 void* tex = gm2::LoadResource(e.texBuf, 0);
-                if (!tex)
-                {
-                    EquipLog("  Phase3[%zu] texture load failed '%s', skip attach", i, e.texBuf);
-                    for (auto& e2 : entries)
-                        if (SameAttachModelGroup(e2, e)) e2.renderCtx = nullptr;
-                    gm2::ReleaseRenderCtx(rctx);
-                    continue;
-                }
-                else
-                {
-                    gm2::BindTexSlot(rctx, tex);
-                    // Do not release here. TextureCreate returns a handle that the render context
-                    // continues to use after BindTexSlot; releasing immediately can recycle it and
-                    // leave the attached M2 sampling the client's missing-texture green.
-                }
+                if (tex) { gm2::BindTexSlot(rctx, tex); gm2::ReleaseResource(tex); }
             }
 
             // subObj->initFlags & 1: when set (character fully initialised), sub_831630 checks the
@@ -1909,15 +752,15 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
                      i, e.attachId, rctx, subInitFlags, (int)isCollection);
             gm2::AttachToScene(rctx, subObj, e.attachId, isCollection);
 
-            void* nativeParent = NativeParentGuarded(rctx);
             BoneRemap remap = BuildBoneRemapGuarded(rctx, subObj);
-            EquipLog("  Phase3[%zu] boneRemap.count=%u requestedParent=0x%p nativeParent=0x%p",
-                     i, (uint32_t)remap.count, subObj, nativeParent);
+            EquipLog("  Phase3[%zu] boneRemap.count=%u", i, (uint32_t)remap.count);
 
             // Propagate boneRemap to siblings sharing (keyBuf, attachId, texBuf).
             for (auto& e2 : entries)
             {
-                if (!SameAttachModelGroup(e2, e)) continue;
+                if (e2.attachId != e.attachId ||
+                    std::strcmp(e2.keyBuf, e.keyBuf) != 0 ||
+                    std::strcmp(e2.texBuf,  e.texBuf)  != 0) continue;
                 if (remap.count > 0) e2.boneRemap = remap;
             }
 
@@ -1927,7 +770,9 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
                 GeosetFilter merged = {};
                 for (auto& e2 : entries)
                 {
-                    if (!SameAttachModelGroup(e2, e)) continue;
+                    if (e2.attachId != e.attachId ||
+                        std::strcmp(e2.keyBuf, e.keyBuf) != 0 ||
+                        std::strcmp(e2.texBuf,  e.texBuf)  != 0) continue;
                     for (uint32_t fi = 0; fi < e2.geoFilter.count && merged.count < 16; ++fi)
                     {
                         bool dup = false;
@@ -1966,302 +811,11 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
         }
     }
 
-    // Best-effort native fallback only -- see the sidecar-first note on LookupItemDisplayId below.
-    // Tries db2::item::kIdTable as a raw record* table indexed by (id - minId), same convention as
-    // db2::map / db2::chrraces in this same file, not a funneled accessor like itemdisplayinfo has.
-    //
-    // Both interpretations tried so far (pointer-array indirection, then flat/contiguous inline
-    // records at kOffDisplayInfoId=0x14) have failed their own self-check in the field: reading back
-    // record[0] does not equal itemEntry, and the failure is a genuine mismatched value (not a guard
-    // fault), so the record IS pointing at readable memory -- just not at the row we think, or the
-    // client's compacted per-item cache doesn't redundantly store the ID at field 0 the way a raw
-    // DBC row would (in which case this self-check can't validate the row at all, correct offset or
-    // not). Diagnosing this further needs a live memory correlation against a known-good (itemEntry,
-    // displayId) pair -- when WXL_EQUIP_LOG is enabled, this dumps a hex window around the computed
-    // candidate address so that can be done by inspection instead of more blind guessing.
-    static uint32_t LookupItemDisplayIdNative(uint32_t itemEntry)
-    {
-        int32_t minId = static_cast<int32_t>(GuardedReadU32(reinterpret_cast<void*>(db2::item::kMinId)));
-        int32_t maxId = static_cast<int32_t>(GuardedReadU32(reinterpret_cast<void*>(db2::item::kMaxId)));
-        if (static_cast<int32_t>(itemEntry) < minId || static_cast<int32_t>(itemEntry) > maxId)
-        {
-            EquipLog("  LookupItemDisplayIdNative: entry=%u out of range [%d,%d] "
-                     "(min/maxId themselves may be stale for this build)", itemEntry, minId, maxId);
-            return 0;
-        }
-
-        uint8_t* record = reinterpret_cast<uint8_t*>(db2::item::kIdTable)
-                         + (itemEntry - static_cast<uint32_t>(minId)) * db2::item::kRecordSize;
-
-        uint32_t selfId = GuardedReadU32(record + 0x00);
-        if (selfId != itemEntry)
-        {
-            EquipLog("  LookupItemDisplayIdNative: entry=%u SELF-CHECK MISMATCH record[0]=%u -- "
-                     "record pointer/indexing is wrong, not just the DisplayInfoID offset", itemEntry, selfId);
-            if (EquipLogEnabled())
-            {
-                // Dump 16 aligned uint32 words (-16..+48 bytes around the candidate record) so a
-                // known-good (itemEntry, displayId) pair can be located by eye. Each word is read
-                // independently guarded, so one bad word can't blank out the rest of the dump.
-                char hex[256] = {};
-                char* p = hex;
-                char* end = hex + sizeof(hex) - 4;
-                for (int base = -16; base < 48 && p < end; base += 4)
-                {
-                    uint32_t word = GuardedReadU32(record + base);
-                    for (int b = 0; b < 4 && p < end; ++b)
-                    {
-                        uint8_t byteVal = static_cast<uint8_t>((word >> (b * 8)) & 0xFF);
-                        p += std::snprintf(p, 4, "%02X ", byteVal);
-                    }
-                }
-                EquipLog("  LookupItemDisplayIdNative: hex[-16..+48) around record=0x%p (LE words): %s",
-                         record, hex);
-            }
-            return 0;
-        }
-
-        constexpr size_t kOffDisplayInfoId = 0x14; // unverified -- see comment above
-        uint32_t displayId = GuardedReadU32(record + kOffDisplayInfoId);
-        EquipLog("  LookupItemDisplayIdNative: entry=%u -> displayId=%u", itemEntry, displayId);
-        return displayId;
-    }
-
-    // Resolves a raw item entry id to its ItemDisplayInfo display id.
-    //
-    // Checks the WXLItemEntryDisplay.csv sidecar override table first -- populate it with known-good
-    // (ItemEntry, DisplayID) pairs from your own item database/SQL dump and this is a guaranteed-correct
-    // O(1) lookup that never touches guesswork about the client's in-memory Item.dbc layout. Falls back
-    // to LookupItemDisplayIdNative only for entries not listed there.
-    static uint32_t LookupItemDisplayId(uint32_t itemEntry)
-    {
-        LoadSidecarModels(); // no-op after the first call
-        auto it = g_sidecarItemDisplay.find(itemEntry);
-        if (it != g_sidecarItemDisplay.end())
-        {
-            EquipLog("  LookupItemDisplayId: entry=%u -> displayId=%u (sidecar override)",
-                     itemEntry, it->second);
-            return it->second;
-        }
-        return LookupItemDisplayIdNative(itemEntry);
-    }
-
     // ─── Event handler implementations ───────────────────────────────────────────
-
-    // Tracks weapon-visual field changes in g_weaponAttached and, once the item entry resolves to a
-    // real ItemDisplayInfo record, registers a baked-texture/material patch for the weapon model the
-    // client itself already loads/attaches natively, via a single VPathPopulateGlobal call that can
-    // do either or both of:
-    //   1. Base ModelTexture_1/2 -- baked directly into the model's own texture-unit table
-    //      (WEAPON_BLADE/OBJECT_SKIN promoted to HARDCODED) the same way VPathPopulate does for a
-    //      freshly-attached armor piece. Vanilla 3.3.5a only auto-binds ModelTexture_1/2 natively for
-    //      Head/Shoulder; for weapons nothing else does it, which is why an otherwise-correctly-
-    //      resolved weapon renders with a blank/white texture.
-    //   2. Sidecar material patching (WXLItemDisplayModelMaterials.csv) -- extra layers beyond
-    //      ModelTexture_1/2 (glow, tint, etc.).
-    // Both are keyed on the model's own real path, not a per-wearer mangled name, so the first
-    // registration for a given displayId covers every subsequent wearer for the rest of the session;
-    // there's nothing left to do at render time (no PerFrame render-context matching, no BindTexSlot
-    // call) since the served bytes already have the texture baked in on the very first load.
-    // owner28 ("the real CMO", same object RebuildAllModels derives from cmo for armor) is resolved
-    // here when available, with a PerFrame retry sweep below for the case where the scene node's
-    // owner back-pointer isn't initialised yet at the time this fires.
-    void EquipExtension::OnWeaponVisualChange(const ev::WeaponVisualChangeArgs& a)
-    {
-        static const char* kSlotNames[3] = { "mainhand", "offhand", "ranged" };
-        if (a.slot >= 3) return; // defensive; core only emits 0/1/2
-        const char* slotName = kSlotNames[a.slot];
-
-        // wxl::game::unit::Model() dereferences unit->model unguarded. a.unit is derived generically
-        // (any object writing field 0x139/0x13B/0x13D, not verified safe for every possible object
-        // type in the game, only proven correct for our own player object) -- read it guarded instead.
-        void* subObj = a.unit
-            ? GuardedReadPtr(reinterpret_cast<uint8_t*>(a.unit) + unit::kUnitModelField)
-            : nullptr;
-        if (!subObj)
-        {
-            EquipLog("*** OnWeaponVisualChange slot=%u(%s) itemEntry=%u unit=0x%p -- null model, skip",
-                     a.slot, slotName, a.itemEntry, a.unit);
-            return;
-        }
-
-        void* owner28 = GuardedReadPtr(reinterpret_cast<uint8_t*>(subObj) + m2::kOffSceneNodeOwner);
-
-        auto& entry = g_weaponAttached[subObj][a.slot];
-        entry.slot      = a.slot;
-        entry.itemEntry = a.itemEntry;
-        entry.subObj    = subObj;
-        entry.owner28   = owner28;
-        entry.renderCtx = nullptr;
-
-        EquipLog("*** OnWeaponVisualChange slot=%u(%s) itemEntry=%u unit=0x%p subObj=0x%p owner28=0x%p",
-                 a.slot, slotName, a.itemEntry, a.unit, subObj, owner28);
-
-        if (a.itemEntry == 0)
-            return; // slot cleared; nothing to resolve
-
-        uint32_t displayId = LookupItemDisplayId(a.itemEntry);
-        if (displayId == 0)
-            return;
-
-        // Same ItemDisplayInfo lookup OnItemSlotChange already uses for armor, just fed a
-        // self-resolved displayId instead of one read off itemDataPtr.
-        alignas(4) uint8_t dispBuf[db2::itemdisplayinfo::kRecordSize] = {};
-        uint32_t ok = Native<db2::itemdisplayinfo::LookupFn>(db2::itemdisplayinfo::kLookup)(
-            reinterpret_cast<void*>(db2::itemdisplayinfo::kStorageObject), nullptr, displayId, dispBuf);
-        if (!ok)
-        {
-            EquipLog("  weapon ItemDisplayInfo lookup FAILED (displayId=%u)", displayId);
-            return;
-        }
-
-        const char* modelName1 = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffModel1);
-        const char* modelName2 = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffModel2);
-        const char* texName1   = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffTex1);
-        const char* texName2   = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffTex2);
-
-        EquipLog("  weapon model resolved: displayId=%u model1='%s' model2='%s' tex1='%s' tex2='%s'",
-                 displayId,
-                 modelName1 ? modelName1 : "(null)", modelName2 ? modelName2 : "(null)",
-                 texName1 ? texName1 : "(null)", texName2 ? texName2 : "(null)");
-
-        // ─── Sidecar material patching for the native weapon model ──────────────────
-        //
-        // Unlike armor, weapons don't go through AttachEntry/GetRenderCtx here: the client already
-        // natively resolves ModelName_1/2 off ItemDisplayInfo and loads/attaches that M2 itself at
-        // AT_HandRight/AT_HandLeft (and the ranged equivalents). There's nothing for this module to
-        // attach. What sidecar WXLItemDisplayModelMaterials.csv rows *can* still do is patch extra
-        // material/texture layers directly into that same M2's bytes -- glow, edgefade, tint overlays,
-        // anything ModelTexture_1/2 alone can't express -- via VPathPopulateGlobal, which registers a
-        // patched version of the model under its own real (unmangled) archive path. Every future load
-        // of that exact path, by any character, is transparently served the patched bytes; no new
-        // model needs to be attached and no AttachEntry/GetRenderCtx/BindTexSlot plumbing is needed.
-        //
-        // This only works because the patch is keyed on the model's own path, not on a per-wearer
-        // mangled "_wxl_" name (that's what VPathPopulate/AttachEntry are for). That's exactly right
-        // for weapons: the extra layer is a property of the weapon model itself, not of who's holding
-        // it, so a single global registration the first time any player equips displayId covers every
-        // subsequent equip by anyone.
-        LoadSidecarModels(); // no-op after the first call; ensures the materials sidecar is in memory
-
-        const char* icon2str = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffIcon2);
-        uint32_t icon2flags = 0;
-        char customFolder[64] = {};
-        if (icon2str && reinterpret_cast<uintptr_t>(icon2str) > 0x10000
-            && *icon2str && (*icon2str == ':' || (*icon2str >= '0' && *icon2str <= '9')))
-        {
-            uint32_t dummyA_l = 0, dummyA_r = 0, dummyB_l = 0, dummyB_r = 0;
-            ParseIcon2(icon2str, &dummyA_l, &dummyA_r, &dummyB_l, &dummyB_r,
-                       &icon2flags, customFolder, sizeof(customFolder));
-        }
-
-        // Weapon models are not race/gender suffixed by default (matches kSlotConfig's Weapon rows,
-        // defUseRace=defUseGender=false); Icon2 flag 0x80 can still force it for an oddball retail
-        // export that does need per-race/gender weapon variants.
-        const uint32_t pathFlags = (icon2flags & kFlagForceModelRaceGender) ? 0u : (0x2u | 0x4u);
-        const bool needsRaceGender = (pathFlags & (0x2u | 0x4u)) != (0x2u | 0x4u);
-
-        // Only resolve ChrRaces (via owner28, the same "real CMO" pointer the armor path calls cmo)
-        // when a forced-race/gender weapon path could actually need it -- the common case never
-        // touches this and keeps raceCode/genderStr as empty, unused strings.
-        const char* raceCode  = "";
-        const char* genderStr = "";
-        if (needsRaceGender && owner28)
-        {
-            uint32_t raceId = GuardedReadU32(reinterpret_cast<uint8_t*>(owner28) + m2::kOffCmoRace);
-            uint32_t low    = *reinterpret_cast<uint32_t*>(db2::chrraces::kMinId);
-            uint32_t high   = *reinterpret_cast<uint32_t*>(db2::chrraces::kMaxId);
-            if (raceId >= low && raceId <= high)
-            {
-                uint8_t* idTable = *reinterpret_cast<uint8_t**>(db2::chrraces::kIdTable);
-                void* chrRec = *reinterpret_cast<void**>(idTable + (raceId - low) * sizeof(void*));
-                if (chrRec)
-                    raceCode = *reinterpret_cast<const char**>(
-                        reinterpret_cast<uint8_t*>(chrRec) + db2::chrraces::kOffRecordPrefix);
-            }
-            uint32_t genderIdx = GuardedReadU32(reinterpret_cast<uint8_t*>(owner28) + m2::kOffCmoGender);
-            genderStr = *reinterpret_cast<const char**>(db2::genderstrings::kTable + genderIdx * sizeof(void*));
-            if (!raceCode) raceCode = "";
-            if (!genderStr) genderStr = "";
-        }
-
-        static const uint32_t kWeaponModelSlotIndex[3] = { 11, 12, 13 }; // main/off/ranged -> kSlotConfig
-        const SlotConfig& wcfg = kSlotConfig[kWeaponModelSlotIndex[a.slot]];
-
-        auto patchWeaponModel = [&](const char* modelName, const char* texName, uint32_t modelColumn)
-        {
-            if (!modelName || !*modelName) return;
-
-            // Defensive ":geosets" strip -- collection-style suffixes aren't meaningful here since
-            // we're patching the existing native model in place, not filtering attached geometry.
-            char stem[264];
-            const char* colon = std::strchr(modelName, ':');
-            size_t len = colon ? static_cast<size_t>(colon - modelName) : std::strlen(modelName);
-            if (len >= sizeof(stem)) len = sizeof(stem) - 1;
-            std::memcpy(stem, modelName, len);
-            stem[len] = '\0';
-            if (!stem[0]) return;
-
-            if (needsRaceGender && (!*raceCode || !*genderStr))
-            {
-                EquipLog("  weapon patch: model=%u '%s' -- forced race/gender path requested "
-                         "(Icon2 flag 0x80) but race/gender could not be resolved, skipping", modelColumn, stem);
-                return;
-            }
-
-            char modelPath[264];
-            BuildSlotPath(modelPath, stem, raceCode, genderStr, pathFlags, wcfg.folder, false,
-                          customFolder[0] ? customFolder : nullptr);
-
-            // Base ModelTexture_N -- baked directly into the model's own texture-unit table
-            // (WEAPON_BLADE/OBJECT_SKIN promoted to HARDCODED, same as VPathPopulate does for a
-            // freshly-attached armor piece) rather than bound at runtime. Vanilla 3.3.5a only
-            // auto-binds ModelTexture_1/2 natively for Head/Shoulder; for weapons nothing else
-            // does it, which is why an otherwise-correctly-resolved weapon renders with a blank/
-            // white texture. Baking it into the served bytes means the very first load already has
-            // the right texture -- no per-frame render-context matching or BindTexSlot call needed.
-            char texPath[264] = {};
-            if (texName && *texName)
-                BuildTexPath(texPath, sizeof(texPath), texName, raceCode, genderStr,
-                             pathFlags, wcfg.folder, false,
-                             customFolder[0] ? customFolder : nullptr, stem);
-
-            // Sidecar material patch (WXLItemDisplayModelMaterials.csv) -- extra layers beyond
-            // ModelTexture_1/2 (glow, tint, edgefade...). Independent of texPath above; either or
-            // both can be empty and VPathPopulateGlobal just skips whichever step has nothing to do.
-            char matTexSpec[2048] = {};
-            BuildMaterialPatchSpecWeaponFallback(matTexSpec, sizeof(matTexSpec), displayId, modelColumn, 0, stem,
-                                   raceCode, genderStr, wcfg.folder, false,
-                                   customFolder[0] ? customFolder : nullptr, stem);
-            if (!matTexSpec[0])
-                EquipLog("  weapon patch: model=%u '%s' -- no material sidecar rows", modelColumn, stem);
-
-            if (!texPath[0] && !matTexSpec[0])
-            {
-                EquipLog("  weapon patch: model=%u '%s' -- nothing to bake (no ModelTexture_N, "
-                         "no material sidecar rows)", modelColumn, stem);
-                return;
-            }
-
-            bool registered = VPathPopulateGlobal(modelPath, texPath[0] ? texPath : nullptr,
-                                                   matTexSpec[0] ? matTexSpec : nullptr);
-            EquipLog("  weapon patch: model=%u path='%s' tex='%s' spec='%s' registered=%d",
-                     modelColumn, modelPath, texPath, matTexSpec, registered ? 1 : 0);
-        };
-
-        patchWeaponModel(modelName1, texName1, 0);
-        patchWeaponModel(modelName2, texName2, 1);
-
-        // TODO: attaching an *additional* M2 to a weapon (as opposed to patching the one the client
-        // already loads) still needs the same three pieces the old comment here described: a real
-        // attach-point RE pass for weapon-specific AT_ ids, SafeGetRenderCtx(owner28, path), and the
-        // BindTexSlot/AttachToScene sequence the armor path uses. Out of scope for the baked-texture
-        // and material-patch features above, neither of which need it.
-    }
 
     void EquipExtension::OnItemSlotChange(const ev::ItemSlotChangeArgs& a)
     {
-        if (a.modelSlot >= 14) return;
+        if (a.modelSlot >= 11) return;
         const SlotConfig& cfg = kSlotConfig[a.modelSlot];
 
         void* cmo = a.charModelObj;
@@ -2288,48 +842,37 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
         uint32_t ok = Native<db2::itemdisplayinfo::LookupFn>(db2::itemdisplayinfo::kLookup)(
             reinterpret_cast<void*>(db2::itemdisplayinfo::kStorageObject),
             nullptr, displayId, dispBuf);
-        const char* modelName1 = nullptr;
-        const char* modelName2 = nullptr;
-        const char* texName1   = nullptr;
-        const char* texName2   = nullptr;
-        const char* icon2str   = nullptr;
-        if (ok)
-        {
-            modelName1 = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffModel1);
-            modelName2 = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffModel2);
-            texName1   = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffTex1);
-            texName2   = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffTex2);
-            icon2str   = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffIcon2);
-            EquipLog("  DBC ok: model1='%s' model2='%s' tex1='%s' tex2='%s' icon2ptr=0x%p icon2='%s'",
-                     modelName1 ? modelName1 : "(null)", modelName2 ? modelName2 : "(null)",
-                     texName1 ? texName1 : "(null)", texName2 ? texName2 : "(null)",
-                     static_cast<const void*>(icon2str),
-                     (icon2str && reinterpret_cast<uintptr_t>(icon2str) > 0x10000 && *icon2str)
-                         ? icon2str : "(empty/invalid)");
-        }
-        else
+        if (!ok)
         {
             EquipLog("  DBC lookup FAILED (displayId=%u not found)", displayId);
             return;
         }
+
+        const char* modelName1 = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffModel1);
+        const char* modelName2 = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffModel2);
+        const char* texName1   = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffTex1);
+        const char* texName2   = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffTex2);
+        const char* icon2str   = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffIcon2);
+
+        EquipLog("  DBC ok: model1='%s' model2='%s' tex1='%s' tex2='%s' icon2ptr=0x%p icon2='%s'",
+                 modelName1 ? modelName1 : "(null)",
+                 modelName2 ? modelName2 : "(null)",
+                 texName1   ? texName1   : "(null)",
+                 texName2   ? texName2   : "(null)",
+                 static_cast<const void*>(icon2str),
+                 (icon2str && reinterpret_cast<uintptr_t>(icon2str) > 0x10000 && *icon2str) ? icon2str : "(empty/invalid)");
 
         // Parse Icon2 attach config (start with defaults from slot config).
         uint32_t attachA_l = cfg.defAttach1, attachA_r = cfg.defAttach1;
         uint32_t attachB_l = cfg.defAttach2, attachB_r = cfg.defAttach2;
         uint32_t icon2flags = 0;
         char customFolder[64] = {};
-        bool icon2AttachAExplicit = false;
-        bool icon2AttachBExplicit = false;
         // Guard pointer range before dereferencing: a raw integer in g_disp+0x18 could be a
         // small non-null value (GeosetGroup integer) that would AV if dereferenced directly.
         if (icon2str && reinterpret_cast<uintptr_t>(icon2str) > 0x10000
             && *icon2str && (*icon2str == ':' || (*icon2str >= '0' && *icon2str <= '9')))
-        {
-            icon2AttachAExplicit = Icon2FieldHasValue(icon2str, 0);
-            icon2AttachBExplicit = Icon2FieldHasValue(icon2str, 1);
             ParseIcon2(icon2str, &attachA_l, &attachA_r, &attachB_l, &attachB_r,
                        &icon2flags, customFolder, sizeof(customFolder));
-        }
 
         // Use left-side attach values (0x80 sided-slot selection not yet implemented).
         uint32_t attachA = attachA_l;
@@ -2393,206 +936,83 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
             else { std::strncpy(stemOut, name, stemSz - 1); stemOut[stemSz - 1] = '\0'; }
         };
 
-        bool rowHasCollection = false;
-        bool rowHasNormal = false;
-        AnalyzeModelList(modelName1, &rowHasCollection, &rowHasNormal);
-        AnalyzeModelList(modelName2, &rowHasCollection, &rowHasNormal);
-        const bool mixedCollectionRow = rowHasCollection && rowHasNormal;
-
         // Effective path flags: collection models always use race+gender; normal models use slot defaults.
         // Icon2 flags 0x2/0x4 can still suppress race/gender regardless.
         auto effectiveFlags = [&](bool isCollection) -> uint32_t
         {
             uint32_t ef = icon2flags;
-            if (isCollection && !(ef & 0x40))
-            {
-                const bool appendsRace = (ef & 0x4) == 0;
-                const bool appendsGender = (ef & 0x2) == 0;
-                if (appendsRace && appendsGender)
-                    ef |= 0x40;
-            }
             if (!isCollection)
             {
-                const bool forceModelRaceGender =
-                    (ef & kFlagForceModelRaceGender) || ((ef & 0x40) && !mixedCollectionRow);
-                if (!forceModelRaceGender)
-                {
-                    if (!cfg.defUseRace)   ef |= 0x4;
-                    if (!cfg.defUseGender) ef |= 0x2;
-                }
+                if (!cfg.defUseRace)   ef |= 0x4;
+                if (!cfg.defUseGender) ef |= 0x2;
             }
             return ef;
         };
 
-        auto attachForEntry = [](bool isCollection, bool mixedRow, uint32_t columnAttach,
-                                 uint32_t defaultAttach, bool explicitAttach) -> uint32_t
+        // Model 1
+        if (modelName1 && *modelName1)
         {
-            if (mixedRow) return isCollection ? kCollectionAttach : defaultAttach;
-            if (isCollection && !explicitAttach) return kCollectionAttach;
-            return columnAttach;
-        };
+            char stem1[264]; GeosetFilter geo1;
+            splitModelName(modelName1, stem1, sizeof(stem1), &geo1);
+            bool isCol1 = geo1.count > 0;
+            uint32_t ef1 = effectiveFlags(isCol1);
 
-        auto addModelList = [&](const char* label, const char* modelList, const char* texList,
-                                uint32_t columnAttach, uint32_t defaultAttach, bool explicitAttach)
+            char m1Path[264];
+            BuildSlotPath(m1Path, stem1, raceCode, genderStr, ef1, cfg.folder, isCol1, customFolder);
+
+            char texPath1[264] = {};
+            if (texName1 && *texName1)
+                BuildTexPath(texPath1, sizeof(texPath1), texName1, raceCode, genderStr,
+                             ef1, cfg.folder, isCol1, customFolder, stem1);
+
+            EquipLog("  M1: attach=%u path='%s' tex='%s' geoCount=%u",
+                     attachA, m1Path, texPath1[0] ? texPath1 : "(none)", geo1.count);
+
+            AttachEntry e1 = {};
+            e1.equipSlot = a.modelSlot;
+            e1.attachId  = attachA;
+            e1.subObj    = subObj;
+            std::memcpy(e1.keyBuf, m1Path,   sizeof(e1.keyBuf));
+            std::memcpy(e1.texBuf, texPath1, sizeof(e1.texBuf));
+            e1.geoFilter = geo1;
+            g_attached[cmo].push_back(e1);
+        }
+        else
         {
-            bool anyModel = false;
-            for (uint32_t idx = 0; idx < 16; ++idx)
-            {
-                char modelPart[264] = {};
-                if (!CopyListPart(modelList, idx, modelPart, sizeof(modelPart))) break;
-                if (!modelPart[0]) continue;
-                anyModel = true;
+            EquipLog("  M1: no model name, skip");
+        }
 
-                char texPart[264] = {};
-                if (!CopyListPart(texList, idx, texPart, sizeof(texPart)))
-                    CopyListPart(texList, 0, texPart, sizeof(texPart));
-
-                char stem[264]; GeosetFilter geo;
-                splitModelName(modelPart, stem, sizeof(stem), &geo);
-                if (!stem[0])
-                {
-                    EquipLog("  %s[%u]: empty stem after split, skip", label, idx);
-                    continue;
-                }
-
-                const bool isCollection = geo.count > 0;
-                if (!isCollection && !SlotAllowsNormalObjectModel(a.modelSlot))
-                {
-                    EquipLog("  %s[%u]: normal model '%s' ignored for texture-only slot %u",
-                             label, idx, stem, a.modelSlot);
-                    continue;
-                }
-
-                const uint32_t ef = effectiveFlags(isCollection);
-                uint32_t attach = attachForEntry(isCollection, mixedCollectionRow, columnAttach,
-                                                 defaultAttach, explicitAttach);
-                attach = InferObjectComponentAttach(stem, isCollection, explicitAttach, attach);
-                if (isCollection && IsCollectionGloveBodyModel(a.modelSlot, stem))
-                    attach = kCollectionAttach;
-                if (attach == static_cast<uint32_t>(-1))
-                {
-                    EquipLog("  %s[%u]: attach==-1, skip", label, idx);
-                    continue;
-                }
-
-                char modelPath[264];
-                BuildSlotPath(modelPath, stem, raceCode, genderStr, ef, cfg.folder,
-                              isCollection, customFolder);
-
-                char texPath[264] = {};
-                if (texPart[0])
-                    BuildTexPath(texPath, sizeof(texPath), texPart, raceCode, genderStr,
-                                 ef, cfg.folder, isCollection, customFolder, stem);
-
-                char matTexSpec[2048] = {};
-                const uint32_t modelColumn = (label && label[1] == '1') ? 0u : 1u;
-                BuildMaterialPatchSpec(matTexSpec, sizeof(matTexSpec), displayId,
-                                       modelColumn, idx, stem, raceCode, genderStr,
-                                       cfg.folder, isCollection, customFolder, stem);
-
-                EquipLog("  %s[%u]: attach=%u path='%s' tex='%s' mat='%s' geoCount=%u",
-                         label, idx, attach, modelPath, texPath[0] ? texPath : "(none)",
-                         matTexSpec, geo.count);
-
-                AttachEntry e = {};
-                e.equipSlot = a.modelSlot;
-                e.attachId  = attach;
-                e.subObj    = subObj;
-                std::memcpy(e.keyBuf, modelPath, sizeof(e.keyBuf));
-                std::memcpy(e.texBuf, texPath,   sizeof(e.texBuf));
-                std::memcpy(e.matTexBuf, matTexSpec, sizeof(e.matTexBuf));
-                e.geoFilter = geo;
-                if (isCollection && mixedCollectionRow)
-                    e.mergeKey = ((a.modelSlot + 1) << 16) |
-                                 ((label && label[1] == '1' ? 1u : 2u) << 8) |
-                                 (idx & 0xFFu);
-                if (e.mergeKey)
-                    EquipLog("  %s[%u]: isolated collection mergeKey=0x%X", label, idx, e.mergeKey);
-                g_attached[cmo].push_back(e);
-            }
-
-            if (!anyModel) EquipLog("  %s: no model name, skip", label);
-        };
-
-        auto addSidecarModels = [&]() -> bool
+        // Model 2
+        if (modelName2 && *modelName2 && attachB != static_cast<uint32_t>(-1))
         {
-            LoadSidecarModels();
-            auto it = g_sidecarModels.find(displayId);
-            if (it == g_sidecarModels.end() || it->second.empty()) return false;
+            char stem2[264]; GeosetFilter geo2;
+            splitModelName(modelName2, stem2, sizeof(stem2), &geo2);
+            bool isCol2 = geo2.count > 0;
+            uint32_t ef2 = effectiveFlags(isCol2);
 
-            bool added = false;
-            uint32_t sidecarIndex = 0;
-            for (const SidecarModelEntry& sc : it->second)
-            {
-                if (sc.modelSlot != static_cast<uint32_t>(-1) && sc.modelSlot != a.modelSlot)
-                    continue;
+            char m2Path[264];
+            BuildSlotPath(m2Path, stem2, raceCode, genderStr, ef2, cfg.folder, isCol2, customFolder);
 
-                uint32_t attach = sc.attachId;
-                if (attach == static_cast<uint32_t>(-1))
-                    attach = cfg.defAttach1;
-                if (attach == static_cast<uint32_t>(-1))
-                    continue;
+            char texPath2[264] = {};
+            if (texName2 && *texName2)
+                BuildTexPath(texPath2, sizeof(texPath2), texName2, raceCode, genderStr,
+                             ef2, cfg.folder, isCol2, customFolder, stem2);
 
-                const bool isCollectionPath =
-                    (sc.folder[0] && StartsWithCI(sc.folder, "Collections")) ||
-                    sc.geoFilter.count > 0 ||
-                    StartsWithCI(sc.model, "collections_");
-                if (isCollectionPath && IsCollectionGloveBodyModel(a.modelSlot, sc.model))
-                    attach = kCollectionAttach;
-                if (!isCollectionPath && !SlotAllowsNormalObjectModel(a.modelSlot))
-                {
-                    EquipLog("  SC[%u]: normal model '%s' ignored for texture-only slot %u",
-                             sidecarIndex, sc.model, a.modelSlot);
-                    ++sidecarIndex;
-                    continue;
-                }
-                const uint32_t modelFlags =
-                    (sc.modelFlags == 0xffffffffu) ? effectiveFlags(isCollectionPath) : sc.modelFlags;
-                const uint32_t textureFlags =
-                    (sc.textureFlags == 0xffffffffu) ? effectiveFlags(isCollectionPath) : sc.textureFlags;
+            EquipLog("  M2: attach=%u path='%s' tex='%s' geoCount=%u",
+                     attachB, m2Path, texPath2[0] ? texPath2 : "(none)", geo2.count);
 
-                char modelPath[264];
-                BuildSlotPath(modelPath, sc.model, raceCode, genderStr, modelFlags, cfg.folder,
-                              isCollectionPath, sc.folder[0] ? sc.folder : nullptr);
-
-                char texPath[264] = {};
-                if (sc.texture[0])
-                    BuildTexPath(texPath, sizeof(texPath), sc.texture, raceCode, genderStr,
-                                 textureFlags, cfg.folder, isCollectionPath,
-                                 sc.folder[0] ? sc.folder : nullptr, sc.model);
-
-                char matTexSpec[2048] = {};
-                BuildMaterialPatchSpec(matTexSpec, sizeof(matTexSpec), displayId,
-                                       static_cast<uint32_t>(-1), sidecarIndex, sc.model,
-                                       raceCode, genderStr, cfg.folder, isCollectionPath,
-                                       sc.folder[0] ? sc.folder : nullptr, sc.model);
-
-                EquipLog("  SC[%u]: attach=%u path='%s' tex='%s' mat='%s' geoCount=%u slot=%u",
-                         sidecarIndex, attach, modelPath, texPath[0] ? texPath : "(none)",
-                         matTexSpec, sc.geoFilter.count, sc.modelSlot);
-
-                AttachEntry e = {};
-                e.equipSlot = a.modelSlot;
-                e.attachId  = attach;
-                e.subObj    = subObj;
-                std::memcpy(e.keyBuf, modelPath, sizeof(e.keyBuf));
-                std::memcpy(e.texBuf, texPath,   sizeof(e.texBuf));
-                std::memcpy(e.matTexBuf, matTexSpec, sizeof(e.matTexBuf));
-                e.geoFilter = sc.geoFilter;
-                g_attached[cmo].push_back(e);
-                added = true;
-                ++sidecarIndex;
-            }
-
-            if (added)
-                EquipLog("  sidecar used for displayId=%u, DBC model lists skipped", displayId);
-            return added;
-        };
-
-        if (!addSidecarModels())
+            AttachEntry e2 = {};
+            e2.equipSlot = a.modelSlot;
+            e2.attachId  = attachB;
+            e2.subObj    = subObj;
+            std::memcpy(e2.keyBuf, m2Path,   sizeof(e2.keyBuf));
+            std::memcpy(e2.texBuf, texPath2, sizeof(e2.texBuf));
+            e2.geoFilter = geo2;
+            g_attached[cmo].push_back(e2);
+        }
+        else
         {
-            addModelList("M1", modelName1, texName1, attachA, cfg.defAttach1, icon2AttachAExplicit);
-            addModelList("M2", modelName2, texName2, attachB, cfg.defAttach2, icon2AttachBExplicit);
+            EquipLog("  M2: no model name or attachB==-1, skip");
         }
 
         EquipLog("  calling RebuildAllModels");
@@ -2616,29 +1036,6 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
     void EquipExtension::OnM2PerFrameUpdate(const ev::M2PerFrameUpdateArgs& a)
     {
         void* renderCtx = a.renderCtx;
-
-        // Weapon owner28 retry sweep: OnWeaponVisualChange can fire before the character's scene
-        // node has an initialised owner back-pointer (owner28 == null), same timing window
-        // RebuildAllModels already defers around for armor via this same PerFrame tick. Runs
-        // independent of g_attached below -- must not be skipped by g_attached's own early-return.
-        if (!g_weaponAttached.empty())
-        {
-            for (auto& [subObj, entries] : g_weaponAttached)
-            {
-                for (auto& e : entries)
-                {
-                    if (e.itemEntry == 0 || e.owner28) continue; // empty slot, or already resolved
-                    void* owner28 = GuardedReadPtr(reinterpret_cast<uint8_t*>(subObj) + m2::kOffSceneNodeOwner);
-                    if (owner28)
-                    {
-                        e.owner28 = owner28;
-                        EquipLog("  weapon owner28 resolved (deferred): slot=%u itemEntry=%u subObj=0x%p owner28=0x%p",
-                                 e.slot, e.itemEntry, subObj, owner28);
-                    }
-                }
-            }
-        }
-
         if (g_attached.empty()) return;
 
         // Purge dead CMOs: cmo->sceneNode is zeroed when WoW frees the character model object.
@@ -2646,12 +1043,7 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
         for (auto it = g_attached.begin(); it != g_attached.end(); )
         {
             void* sub = GuardedReadPtr(reinterpret_cast<uint8_t*>(it->first) + m2::kOffCmoSceneNode);
-            if (!sub)
-            {
-                void* deadCmo = it->first;
-                VPathEvictCmo(deadCmo);
-                it = g_attached.erase(it);
-            }
+            if (!sub) { VPathEvictCmo(it->first); it = g_attached.erase(it); }
             else      ++it;
         }
         if (g_attached.empty()) return;
@@ -2681,7 +1073,6 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
             {
                 for (auto& entry : entries)
                 {
-                    if (!IsCollectionEntry(entry)) continue;
                     if (!entry.renderCtx || entry.boneRemap.count == 0) continue;
                     auto* collBuf = reinterpret_cast<uint8_t*>(
                         GuardedReadPtr(reinterpret_cast<uint8_t*>(entry.renderCtx) + m2::kOffInstBonePalette));
@@ -2697,20 +1088,13 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
                         entry.charSweepApplied = true;
                     }
                     const BoneRemap& remap = entry.boneRemap;
-                    const uint32_t collBoneCount = RenderCtxBoneCountGuarded(entry.renderCtx);
-                    const uint32_t charBoneCount = RenderCtxBoneCountGuarded(renderCtx);
-                    if (!CopyRemappedBonesGuarded(collBuf, collBoneCount, charBuf, charBoneCount,
-                                                  remap, entry.renderCtx, renderCtx))
+                    for (uint32_t bi = 0; bi < remap.count; ++bi)
                     {
-                        EquipLog("  CharSweep(bone): guarded copy failed rctx=0x%p count=%u",
-                                 entry.renderCtx, (uint32_t)remap.count);
-                        void* failedCtx = entry.renderCtx;
-                        for (auto& sibling : entries)
-                        {
-                            if (sibling.renderCtx != failedCtx) continue;
-                            sibling.renderCtx = nullptr;
-                            sibling.boneRemap = {};
-                        }
+                        uint8_t ci = remap.collToChar[bi];
+                        if (ci == 0xFF) continue;
+                        std::memcpy(collBuf + bi * m2::kBonePaletteStride,
+                                    charBuf + ci * m2::kBonePaletteStride,
+                                    m2::kBonePaletteStride);
                     }
                 }
             }
@@ -2736,28 +1120,18 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
                     {
                         // SafeGetRenderCtx guards against dangling hash-table buckets (same
                         // root cause as the RebuildAllModels equip crash — see that function).
-                        const char* pfKey = entry.mangledKeyBuf[0] ? entry.mangledKeyBuf : entry.keyBuf;
+                        const char* pfKey = (entry.geoFilter.count > 0 && entry.mangledKeyBuf[0])
+                                             ? entry.mangledKeyBuf : entry.keyBuf;
                         void* rctx = SafeGetRenderCtx(owner28, pfKey);
                         if (rctx)
                         {
                             if (entry.texBuf[0])
                             {
                                 void* tex = gm2::LoadResource(entry.texBuf, 0);
-                                if (!tex)
-                                {
-                                    EquipLog("  PerFrame reattach texture load failed '%s', skip", entry.texBuf);
-                                    for (auto& e2 : entries)
-                                        if (e2.renderCtx == renderCtx) e2.renderCtx = nullptr;
-                                    gm2::ReleaseRenderCtx(rctx);
-                                    continue;
-                                }
-                                else
-                                {
-                                    gm2::BindTexSlot(rctx, tex);
-                                    // Keep the texture handle alive for the attached render context.
-                                }
+                                if (tex) { gm2::BindTexSlot(rctx, tex); gm2::ReleaseResource(tex); }
                             }
-                            gm2::AttachToScene(rctx, entry.subObj, entry.attachId, IsCollectionEntry(entry));
+                            gm2::DetachSlot(entry.subObj, entry.attachId);
+                            gm2::AttachToScene(rctx, entry.subObj, entry.attachId, entry.geoFilter.count > 0);
                             for (auto& e2 : entries)
                                 if (e2.renderCtx == renderCtx) e2.renderCtx = rctx;
                             gm2::ReleaseRenderCtx(rctx);
@@ -2779,7 +1153,6 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
                 // Bone matrix copy via 3-pass remap table.
                 // charCtx is the character's render_ctx (= cmo->sceneNode = the outer frame call).
                 // The collection M2's bone buffer is overwritten with corresponding char matrices.
-                if (!IsCollectionEntry(entry)) return;
                 void* charCtx = GuardedReadPtr(reinterpret_cast<uint8_t*>(cmo) + m2::kOffCmoSceneNode);
                 if (charCtx && charCtx != renderCtx)
                 {
@@ -2833,12 +1206,6 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
                         }
                     }
 
-                    if (remap.count == 0)
-                    {
-                        entry.perFrameLogged = true;
-                        return;
-                    }
-
                     auto* charBuf = reinterpret_cast<uint8_t*>(
                         GuardedReadPtr(reinterpret_cast<uint8_t*>(charCtx) + m2::kOffInstBonePalette));
                     auto* collBuf = reinterpret_cast<uint8_t*>(
@@ -2867,19 +1234,13 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
 
                     if (charBuf && collBuf)
                     {
-                        const uint32_t collBoneCount = RenderCtxBoneCountGuarded(renderCtx);
-                        const uint32_t charBoneCount = RenderCtxBoneCountGuarded(charCtx);
-                        if (!CopyRemappedBonesGuarded(collBuf, collBoneCount, charBuf, charBoneCount,
-                                                      remap, renderCtx, charCtx))
+                        for (uint32_t i = 0; i < remap.count; ++i)
                         {
-                            EquipLog("  PerFrame(copy): guarded copy failed rctx=0x%p count=%u",
-                                     renderCtx, (uint32_t)remap.count);
-                            for (auto& sibling : entries)
-                            {
-                                if (sibling.renderCtx != renderCtx) continue;
-                                sibling.renderCtx = nullptr;
-                                sibling.boneRemap = {};
-                            }
+                            uint8_t ci = remap.collToChar[i];
+                            if (ci == 0xFF) continue;
+                            std::memcpy(collBuf + i * m2::kBonePaletteStride,
+                                        charBuf + ci * m2::kBonePaletteStride,
+                                        m2::kBonePaletteStride);
                         }
                     }
                 }
@@ -2901,7 +1262,7 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
         {
             for (auto& entry : entries)
             {
-                if (!entry.renderCtx || !IsCollectionEntry(entry)) continue;
+                if (!entry.renderCtx || entry.geoFilter.count == 0) continue;
                 void* entryModel = GuardedReadPtr(
                     reinterpret_cast<uint8_t*>(entry.renderCtx) + m2::kOffInstModel);
                 if (entryModel != model) continue;
@@ -2919,17 +1280,14 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
                     }
                 }
 
-                if (merged.count > 0)
-                {
-                    auto* skin = gm2::Skin(model);
-                    EquipLog("  OnM2SkinFinalize(primary): model=0x%p skin=0x%p merged.count=%u ids=[%u %u %u %u]",
-                             model, static_cast<void*>(skin), merged.count,
-                             merged.count > 0 ? merged.ids[0] : 0,
-                             merged.count > 1 ? merged.ids[1] : 0,
-                             merged.count > 2 ? merged.ids[2] : 0,
-                             merged.count > 3 ? merged.ids[3] : 0);
-                    if (skin) ApplyRawTriFilter(skin, merged);
-                }
+                auto* skin = gm2::Skin(model);
+                EquipLog("  OnM2SkinFinalize(primary): model=0x%p skin=0x%p merged.count=%u ids=[%u %u %u %u]",
+                         model, static_cast<void*>(skin), merged.count,
+                         merged.count > 0 ? merged.ids[0] : 0,
+                         merged.count > 1 ? merged.ids[1] : 0,
+                         merged.count > 2 ? merged.ids[2] : 0,
+                         merged.count > 3 ? merged.ids[3] : 0);
+                if (skin) ApplyRawTriFilter(skin, merged);
 
                 // Bone remap: apply immediately on async load completion.
                 // OnM2SkinFinalize is the earliest moment entry.renderCtx is valid and the
@@ -2960,20 +1318,13 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
                              (charBuf && collBuf) ? "APPLIED" : "DEFERRED-to-PerFrame");
                     if (charBuf && collBuf)
                         {
-                            const uint32_t collBoneCount = RenderCtxBoneCountGuarded(entry.renderCtx);
-                            const uint32_t charBoneCount = RenderCtxBoneCountGuarded(charCtx);
-                            if (!CopyRemappedBonesGuarded(collBuf, collBoneCount, charBuf, charBoneCount,
-                                                          remap, entry.renderCtx, charCtx))
+                            for (uint32_t bi = 0; bi < remap.count; ++bi)
                             {
-                                EquipLog("  OnM2SkinFinalize(copy): guarded copy failed rctx=0x%p count=%u",
-                                         entry.renderCtx, (uint32_t)remap.count);
-                                void* failedCtx = entry.renderCtx;
-                                for (auto& sibling : entries)
-                                {
-                                    if (sibling.renderCtx != failedCtx) continue;
-                                    sibling.renderCtx = nullptr;
-                                    sibling.boneRemap = {};
-                                }
+                                uint8_t ci = remap.collToChar[bi];
+                                if (ci == 0xFF) continue;
+                                std::memcpy(collBuf + bi * m2::kBonePaletteStride,
+                                            charBuf + ci * m2::kBonePaletteStride,
+                                            m2::kBonePaletteStride);
                             }
                         }
                     }
@@ -3054,98 +1405,81 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
     }
 
     // ─── OnBuildBonePalette ───────────────────────────────────────────────────────
-    // Re-apply the character remap after the engine's native palette build. ModelFrame clones do not fire
-    // equip-slot events, but preserve the shared collection/character model pair, so handle those too.
+    // Fires POST-engine on every kBuildBonePalette call (one per M2 instance per frame).
+    // Only acts on collection models (initFlags & 0x40000): the engine does not drive their
+    // bone palette via parent transforms, so the outer scene-traversal at 0x821B4E fills them
+    // with T-pose, overwriting any CharSweep copy from the character's PerFrameUpdate.
+    // Re-applying here guarantees the copy is the last write before GPU upload.
     void EquipExtension::OnBuildBonePalette(const ev::BuildBonePaletteArgs& a)
     {
-        if (g_attached.empty() || !a.renderCtx) return;
+        if (g_attached.empty()) return;
         void* renderCtx = a.renderCtx;
-        void* childModel = GuardedReadPtr(reinterpret_cast<uint8_t*>(renderCtx) + m2::kOffInstModel);
-        AttachEntry* cloneCandidate = nullptr;
-        void* clonePoseSource = nullptr;
+
+        // Fast reject: only collection models need manual bone driving.
+        uint32_t initF = GuardedReadU32(
+            reinterpret_cast<uint8_t*>(renderCtx) + m2::kOffInstInitFlags);
+        if (!(initF & 0x40000)) return;
 
         for (auto& [cmo, entries] : g_attached)
         {
-            void* charRctx = GuardedReadPtr(reinterpret_cast<uint8_t*>(cmo) + m2::kOffCmoSceneNode);
             for (auto& entry : entries)
             {
-                if (!IsCollectionEntry(entry)) continue;
-                if (entry.renderCtx != renderCtx)
-                {
-                    if (!cloneCandidate && childModel && BoneRemapHasMatch(entry.boneRemap) &&
-                        entry.boneRemap.collectionModel == childModel)
-                    {
-                        void* source = FindAncestorWithModelGuarded(renderCtx, entry.boneRemap.characterModel);
-                        if (source) { cloneCandidate = &entry; clonePoseSource = source; }
-                    }
-                    continue;
-                }
-
-                void* poseSource = FindAncestorWithModelGuarded(renderCtx, entry.boneRemap.characterModel);
-                if (!poseSource) poseSource = NativeParentGuarded(renderCtx);
-                if (!poseSource) poseSource = charRctx;
-                if (!poseSource || poseSource == renderCtx) return;
-
-                if (!BoneRemapMatchesContextsGuarded(entry.boneRemap, renderCtx, poseSource))
-                {
-                    BoneRemap rebuilt = BuildBoneRemapGuarded(renderCtx, poseSource);
-                    if (!BoneRemapHasMatch(rebuilt)) return;
-                    for (auto& sibling : entries)
-                        if (sibling.renderCtx == renderCtx) sibling.boneRemap = rebuilt;
-                }
-
+                if (entry.renderCtx != renderCtx) continue;
+                if (entry.boneRemap.count == 0) continue;
+                void* charRctx = GuardedReadPtr(
+                    reinterpret_cast<uint8_t*>(cmo) + m2::kOffCmoSceneNode);
+                if (!charRctx) continue;
+                auto* charBuf = reinterpret_cast<uint8_t*>(
+                    GuardedReadPtr(reinterpret_cast<uint8_t*>(charRctx) + m2::kOffInstBonePalette));
+                if (!charBuf) continue;
+                auto* collBuf = reinterpret_cast<uint8_t*>(
+                    GuardedReadPtr(reinterpret_cast<uint8_t*>(renderCtx) + m2::kOffInstBonePalette));
+                if (!collBuf) continue;
                 const BoneRemap& remap = entry.boneRemap;
-                auto* charBuf = reinterpret_cast<uint8_t*>(GuardedReadPtr(
-                    reinterpret_cast<uint8_t*>(poseSource) + m2::kOffInstBonePalette));
-                auto* collBuf = reinterpret_cast<uint8_t*>(GuardedReadPtr(
-                    reinterpret_cast<uint8_t*>(renderCtx) + m2::kOffInstBonePalette));
-                if (!charBuf || !collBuf) return;
-                if (!CopyRemappedBonesGuarded(collBuf, RenderCtxBoneCountGuarded(renderCtx),
-                                              charBuf, RenderCtxBoneCountGuarded(poseSource),
-                                              remap, renderCtx, poseSource))
+
+                if (!entry.bbpLogDone)
                 {
-                    const bool stale = GuardedReadPtr(reinterpret_cast<uint8_t*>(renderCtx) +
-                                                      m2::kOffInstModel) != remap.collectionModel;
-                    for (auto& sibling : entries)
-                    {
-                        if (sibling.renderCtx != renderCtx) continue;
-                        sibling.boneRemap = {};
-                        if (stale) sibling.renderCtx = nullptr;
-                    }
+                    uint32_t xff = 0;
+                    for (uint32_t bi = 0; bi < remap.count; ++bi)
+                        if (remap.collToChar[bi] == 0xFF) ++xff;
+                    float m00 = *reinterpret_cast<const float*>(charBuf); // [0,0] of char bone 0
+                    EquipLog("  OnBBP[first] collRctx=0x%p initF=0x%X count=%u xff=%u"
+                             " map0-7=[%u %u %u %u %u %u %u %u] charBuf[0][0]=%.4f",
+                             renderCtx, initF, (uint32_t)remap.count, xff,
+                             remap.count>0 ? (uint32_t)remap.collToChar[0] : 255u,
+                             remap.count>1 ? (uint32_t)remap.collToChar[1] : 255u,
+                             remap.count>2 ? (uint32_t)remap.collToChar[2] : 255u,
+                             remap.count>3 ? (uint32_t)remap.collToChar[3] : 255u,
+                             remap.count>4 ? (uint32_t)remap.collToChar[4] : 255u,
+                             remap.count>5 ? (uint32_t)remap.collToChar[5] : 255u,
+                             remap.count>6 ? (uint32_t)remap.collToChar[6] : 255u,
+                             remap.count>7 ? (uint32_t)remap.collToChar[7] : 255u,
+                             m00);
+                    entry.bbpLogDone = true;
                 }
-                entry.bbpLogDone = true;
-                return;
+
+                for (uint32_t bi = 0; bi < remap.count; ++bi)
+                {
+                    uint8_t ci = remap.collToChar[bi];
+                    if (ci == 0xFF) continue;
+                    std::memcpy(collBuf + bi * m2::kBonePaletteStride,
+                                charBuf + ci * m2::kBonePaletteStride,
+                                m2::kBonePaletteStride);
+                }
+                return; // renderCtx is unique per (keyBuf,attachId,texBuf) group; one copy suffices
             }
         }
-
-        if (!cloneCandidate || !clonePoseSource) return;
-        const BoneRemap& remap = cloneCandidate->boneRemap;
-        auto* charBuf = reinterpret_cast<uint8_t*>(GuardedReadPtr(
-            reinterpret_cast<uint8_t*>(clonePoseSource) + m2::kOffInstBonePalette));
-        auto* collBuf = reinterpret_cast<uint8_t*>(GuardedReadPtr(
-            reinterpret_cast<uint8_t*>(renderCtx) + m2::kOffInstBonePalette));
-        if (!charBuf || !collBuf) return;
-        if (CopyRemappedBonesGuarded(collBuf, RenderCtxBoneCountGuarded(renderCtx),
-                                    charBuf, RenderCtxBoneCountGuarded(clonePoseSource),
-                                    remap, renderCtx, clonePoseSource))
-            cloneCandidate->cloneBbpLogDone = true;
     }
 
     // ─── Constructor ──────────────────────────────────────────────────────────────
 
     EquipExtension::EquipExtension()
     {
-        if (GetFileAttributesA("WarcraftXL_equip-extension.disable") != INVALID_FILE_ATTRIBUTES)
-        {
-            WLOG_WARN("equip-extension: disabled by client flag");
-            return;
-        }
         on<&EquipExtension::OnItemSlotChange>(ev::Event::OnItemSlotChange);
         on<&EquipExtension::OnItemSlotClear>(ev::Event::OnItemSlotClear);
         on<&EquipExtension::OnM2SkinFinalize>(ev::Event::OnM2SkinFinalize);
         on<&EquipExtension::OnM2PerFrameUpdate>(ev::Event::OnM2PerFrameUpdate);
         on<&EquipExtension::OnBuildBonePalette>(ev::Event::OnBuildBonePalette);
-        on<&EquipExtension::OnWeaponVisualChange>(ev::Event::OnWeaponVisualChange);
     }
 
     // Self-registration: file-scope instance binds handlers at DLL load via EventScript ctor.
