@@ -1448,9 +1448,11 @@ namespace wxl::scripts::equipextension
                                   StartsWithCI(m.texture, "__hide__") ||
                                   StartsWithCI(m.texture, "hide");
             const bool slotTargetMode = ContainsCI(m.targetMode, "SlotGeosets");
+            const bool skinMapTargetMode = ContainsCI(m.targetMode, "SkinMapOnly");
             const bool hasTargets =
                 m.targetBatchIndexes[0] || m.targetSkinSectionIds[0] ||
-                (slotTargetMode && (m.batchIndexes[0] || m.skinSectionIds[0]));
+                ((slotTargetMode || skinMapTargetMode) &&
+                 (m.batchIndexes[0] || m.skinSectionIds[0]));
             if (!hasTargets && !edgeFadeHide) continue;
             if (!isCollection && !hideMode && m.layer == 0 && m.textureType == 2) continue;
             return true;
@@ -1491,8 +1493,9 @@ namespace wxl::scripts::equipextension
             if (!isCollection && !hideMode && m.layer == 0 && m.textureType == 2) continue;
 
             const bool slotTargetMode = ContainsCI(m.targetMode, "SlotGeosets");
+            const bool skinMapTargetMode = ContainsCI(m.targetMode, "SkinMapOnly");
             const bool collectionSkinMapTargets =
-                isCollection && m.batchIndexes[0] && !edgeFadeHide;
+                (isCollection || skinMapTargetMode) && m.batchIndexes[0] && !edgeFadeHide;
             const char* targetBatches = collectionSkinMapTargets
                 ? m.batchIndexes
                 : FirstNonEmpty(m.targetBatchIndexes, slotTargetMode ? m.batchIndexes : "");
@@ -1579,15 +1582,37 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
         if (!matMatch && !stemMatch) continue;
         if (!m.texture[0]) continue;
 
-        // accept SkinMapOnly; use batchIndexes as fallback target if targetBatchIndexes empty
-        const char* targetBatches = FirstNonEmpty(m.targetBatchIndexes, m.batchIndexes);
-        const char* targetSections = FirstNonEmpty(m.targetSkinSectionIds, m.skinSectionIds);
+        const bool hideMode = ContainsCI(m.targetMode, "Hide") ||
+                              StartsWithCI(m.texture, "__hide__") ||
+                              StartsWithCI(m.texture, "hide");
+
+        // batchIndexes/skinSectionIds are only valid as a targeting fallback when the row
+        // explicitly opts in via targetMode -- otherwise they may be geoset-filter columns
+        // repurposed for a different piece, and blindly wiring them into the combo-replace
+        // pass below can point a blend/glow layer at the wrong batch, which shows up as the
+        // OBJECT_SKIN texture bleeding through as the base instead of the intended layer.
+        // This mirrors HasTargetedMaterialRows/BuildMaterialPatchSpec's gating for armor rows.
+        const bool slotTargetMode = ContainsCI(m.targetMode, "SlotGeosets");
+        const bool skinMapTargetMode = ContainsCI(m.targetMode, "SkinMapOnly");
+        const char* targetBatches = FirstNonEmpty(
+            m.targetBatchIndexes, (slotTargetMode || skinMapTargetMode) ? m.batchIndexes : "");
+        const char* targetSections = FirstNonEmpty(
+            m.targetSkinSectionIds, (slotTargetMode || skinMapTargetMode) ? m.skinSectionIds : "");
+        if (!targetBatches[0] && !targetSections[0] && !hideMode) continue;
 
         // build tex path using normalized stem
         char texPath[264] = {};
-        const char* folder = m.folder[0] ? m.folder : customFolder;
-        BuildTexPath(texPath, sizeof(texPath), m.texture, raceCode, genderStr, 0,
-                     slotFolder, isCollection, folder, normStem.c_str());
+        if (hideMode)
+        {
+            std::strncpy(texPath, "__hide__", sizeof(texPath) - 1);
+            texPath[sizeof(texPath) - 1] = '\0';
+        }
+        else
+        {
+            const char* folder = m.folder[0] ? m.folder : customFolder;
+            BuildTexPath(texPath, sizeof(texPath), m.texture, raceCode, genderStr, 0,
+                         slotFolder, isCollection, folder, normStem.c_str());
+        }
         if (!texPath[0]) continue;
 
         const uint32_t textureType = m.textureType == static_cast<uint32_t>(-1) ? 0xffffffffu : m.textureType;
