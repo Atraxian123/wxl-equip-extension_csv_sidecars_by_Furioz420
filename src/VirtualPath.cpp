@@ -456,6 +456,82 @@ namespace wxl::scripts::equipextension
             return ReadU32(modelBytes, texOfs + textureIndex * kTexStride + 0x04);
         }
 
+        // Reads the declared M2 texture-component type (WEAPON_BLADE, OBJECT_SKIN, ...) of a
+        // texture record. Used to cross-check a material patch's assumed combo position instead
+        // of trusting it blindly -- see ResolvePatchTextureIndex.
+        static uint32_t TextureRecordType(const std::vector<uint8_t>& modelBytes,
+                                          uint32_t textureIndex) noexcept
+        {
+            namespace fmt = wxl::structure::m2;
+            if (modelBytes.size() < sizeof(fmt::M2Header)) return 0xffffffffu;
+            if (ReadU32(modelBytes, 0x00) != fmt::kMagicMD20) return 0xffffffffu;
+
+            const uint32_t texCount = ReadU32(modelBytes, 0x50);
+            const uint32_t texOfs = ReadU32(modelBytes, 0x54);
+            constexpr uint32_t kTexStride = sizeof(fmt::M2Texture);
+            if (textureIndex >= texCount || texOfs > modelBytes.size()) return 0xffffffffu;
+            if (texCount > (modelBytes.size() - texOfs) / kTexStride) return 0xffffffffu;
+            return ReadU32(modelBytes, texOfs + textureIndex * kTexStride + 0x00);
+        }
+
+        // Resolves which combo slot within a batch's [comboIndex, comboIndex+textureCount) range
+        // a patch actually targets. Layer alone is a raw ordinal supplied by the sidecar; when the
+        // CSV also supplied a TextureType, this cross-checks that ordinal against the M2's own
+        // per-texture-record type instead of trusting it blindly. Layer can silently point at the
+        // wrong slot if the sidecar's assumed texture-unit ordering doesn't match the model's
+        // actual combo layout -- that mismatch is exactly what previously let an unrelated
+        // (e.g. OBJECT_SKIN) texture end up patched in as if it were the intended blend/effect
+        // layer. Returns 0xffffffff if the patch cannot be safely resolved.
+        static uint32_t ResolvePatchTextureIndex(const std::vector<uint8_t>& modelBytes,
+                                                 const std::vector<uint16_t>& combos,
+                                                 uint16_t comboIndex, uint16_t textureCount,
+                                                 const MaterialPatch& patch) noexcept
+        {
+            if (textureCount == 0 || patch.layer >= textureCount) return 0xffffffffu;
+            if (static_cast<uint32_t>(comboIndex) + textureCount > combos.size()) return 0xffffffffu;
+
+            const uint32_t layerAbs = static_cast<uint32_t>(comboIndex) + patch.layer;
+
+            // No TextureType in the CSV row: keep the original behaviour and trust Layer as an
+            // absolute combo-slot index (also the only sane choice when two layers of the same
+            // type legitimately sit in one batch -- Layer is what tells them apart).
+            if (patch.textureType == 0xffffffffu)
+                return layerAbs;
+
+            const uint32_t layerType = TextureRecordType(modelBytes, combos[layerAbs]);
+            if (layerType == patch.textureType)
+                return layerAbs;
+
+            // Layer's ordinal slot doesn't have the declared type -- search the rest of this
+            // batch's combo range for a slot that does, rather than silently patching whatever
+            // Layer happened to point at.
+            uint32_t match = 0xffffffffu;
+            uint32_t matchCount = 0;
+            for (uint32_t i = 0; i < textureCount; ++i)
+            {
+                const uint32_t idx = static_cast<uint32_t>(comboIndex) + i;
+                if (TextureRecordType(modelBytes, combos[idx]) == patch.textureType)
+                {
+                    match = idx;
+                    ++matchCount;
+                }
+            }
+            if (matchCount == 1)
+            {
+                VPathLog("  VPathPopulate: material patch layer=%u textureType=%u mismatch at combo "
+                         "slot (type=%u); resolved via unique type match at layer=%u instead",
+                         patch.layer, patch.textureType, layerType, match - comboIndex);
+                return match;
+            }
+
+            // Zero or multiple candidates: cannot safely resolve. Skipping is the whole point of
+            // this cross-check -- guessing here is exactly the failure mode it exists to prevent.
+            VPathLog("  VPathPopulate: material patch layer=%u textureType=%u could not be resolved "
+                     "in batch (candidates=%u); skipping rather than risk patching the wrong texture",
+                     patch.layer, patch.textureType, matchCount);
+            return 0xffffffffu;
+        }
+
         static uint32_t AppendHardcodedTexture(std::vector<uint8_t>& modelBytes,
                                                const char* path,
                                                size_t pathLen,
@@ -629,10 +705,10 @@ namespace wxl::scripts::equipextension
 
                     const uint16_t textureCount = ReadU16(skinBytes, b + 0x0E);
                     const uint16_t comboIndex = ReadU16(skinBytes, b + 0x10);
-                    if (textureCount == 0 || patches[pi].layer >= textureCount) continue;
-                    if (static_cast<uint32_t>(comboIndex) + textureCount > combos.size()) continue;
-                    replacementFlags =
-                        TextureFlags(modelBytes, combos[comboIndex + patches[pi].layer]);
+                    const uint32_t resolvedIdx = ResolvePatchTextureIndex(
+                        modelBytes, combos, comboIndex, textureCount, patches[pi]);
+                    if (resolvedIdx == 0xffffffffu) continue;
+                    replacementFlags = TextureFlags(modelBytes, combos[resolvedIdx]);
                     hasTarget = true;
                     break;
                 }
@@ -652,12 +728,12 @@ namespace wxl::scripts::equipextension
 
                     const uint16_t textureCount = ReadU16(skinBytes, b + 0x0E);
                     const uint16_t comboIndex = ReadU16(skinBytes, b + 0x10);
-                    if (textureCount == 0 || patches[pi].layer >= textureCount) continue;
-                    if (static_cast<uint32_t>(comboIndex) + textureCount > combos.size()) continue;
+                    const uint32_t resolvedIdx = ResolvePatchTextureIndex(
+                        modelBytes, combos, comboIndex, textureCount, patches[pi]);
+                    if (resolvedIdx == 0xffffffffu) continue;
                     if (combos.size() + textureCount > 0xffffu) continue;
 
-                    const uint16_t donorTextureIndex =
-                        combos[comboIndex + patches[pi].layer];
+                    const uint16_t donorTextureIndex = combos[resolvedIdx];
                     const uint16_t newComboIndex = static_cast<uint16_t>(combos.size());
                     for (uint32_t ti = 0; ti < textureCount; ++ti)
                     {
