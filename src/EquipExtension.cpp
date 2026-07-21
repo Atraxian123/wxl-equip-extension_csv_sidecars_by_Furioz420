@@ -16,16 +16,13 @@
 
 #include "EquipExtension.hpp"
 #include "VirtualPath.hpp"
-#include "core/Logger.hpp"
 #include "events/Event.hpp"
 #include "game/Binding.hpp"
 #include "game/io/Io.hpp"
 #include "game/m2/M2.hpp"
-#include "game/unit/Unit.hpp"
 #include "offsets/engine/Io.hpp"
 #include "offsets/game/DB2.hpp"
 #include "offsets/game/M2.hpp"
-#include "offsets/game/Unit.hpp"
 
 #include <windows.h>
 
@@ -35,7 +32,6 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
-#include <array>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -45,7 +41,6 @@ namespace wxl::scripts::equipextension
     namespace ev   = wxl::events;
     namespace m2   = wxl::offsets::game::m2;
     namespace db2  = wxl::offsets::game::db2;
-    namespace unit = wxl::offsets::game::unit;
     namespace gm2  = wxl::game::m2;
     using wxl::game::Native;
 
@@ -60,16 +55,14 @@ namespace wxl::scripts::equipextension
     };
 
     // Maps collection bone index → character bone index (0xFF = unmatched).
-    // Built by 3-pass matching: (1a) BoneNameCRC, (1b) key_bone_id raw scan, (1c) BoneIndicesByID LUT,
-    //  then (2) parent-chain propagation.
+    // Built by 3-pass matching: (1a) key_bone_id raw scan, (1b) BoneIndicesByID LUT,
+    // (1c) BoneNameCRC, then (2) parent-chain propagation.
     // Retail collection M2s (full-body chest pieces etc.) routinely have 60-100+ bones;
     // 48 was too small and caused the early-exit, leaving count=0 for all collection models.
     struct BoneRemap
     {
         uint16_t count;
         uint8_t  collToChar[256];
-        void*    collectionModel;
-        void*    characterModel;
     };
 
     struct SidecarModelEntry
@@ -117,30 +110,10 @@ namespace wxl::scripts::equipextension
         bool        perFrameLogged    = false; // suppress repeated per-frame noise after first log
         bool        charSweepApplied = false; // set when character-model PerFrame sweep first copies bones
         bool        bbpLogDone       = false; // suppress OnBuildBonePalette remap dump after first fire
-        bool        cloneBbpLogDone  = false; // suppress duplicate-ModelFrame fallback noise
+        uint16_t    texAnimProbeFrames = 0; // short targeted UV-animation diagnostic
+        uint32_t    texAnimProbeFirst[4] = {};
+        uint8_t     texAnimProbeChanged = 0;
     };
-
-    // ─── Weapon attachment scaffold ─────────────────────────────────────────────
-    //
-    // Weapons have no wrapper 'cmo' (see OnItemSlotChange / hkSlotDispatch) -- OnWeaponVisualChange
-    // hands us unit->model, which is already equal to cmo->sceneNode ('subObj' in the armor path,
-    // confirmed by direct comparison against a live OnItemSlotChange hit on the same character).
-    // So this map is keyed by subObj directly, one step ahead of g_attached's cmo key, and its
-    // matching logic (see the OnM2PerFrameUpdate-equivalent sweep, still TODO) compares subObj
-    // against renderCtx directly -- no cmo->sceneNode indirection needed, we already start there.
-    struct WeaponAttachEntry
-    {
-        uint32_t slot      = static_cast<uint32_t>(-1); // 0=mainhand, 1=offhand, 2=ranged
-        uint32_t itemEntry = 0;                          // raw item entry id (0 = slot empty)
-        void*    subObj    = nullptr;                    // == unit->model; stamped at last update
-        void*    owner28   = nullptr;                    // *(subObj + kOffSceneNodeOwner); "real CMO"
-        void*    renderCtx = nullptr;                     // TODO: set once a real model path is loaded
-    };
-
-    // subObj (== unit->model) -> weapon attach state for that character/unit.
-    // std::array, not a raw C-array: unordered_map's value type needs to be movable/assignable
-    // for operator[]/insert, which a raw T[3] is not.
-    static std::unordered_map<void*, std::array<WeaponAttachEntry, 3>> g_weaponAttached; // [0]=main [1]=off [2]=ranged
 
     // ─── File-scope state ─────────────────────────────────────────────────────────
 
@@ -150,14 +123,6 @@ namespace wxl::scripts::equipextension
     static bool g_sidecarLoaded = false;
     static std::unordered_map<uint32_t, std::vector<SidecarModelEntry>> g_sidecarModels;
     static std::unordered_map<uint32_t, std::vector<SidecarMaterialEntry>> g_sidecarMaterials;
-
-    // Optional itemEntry -> ItemDisplayInfo displayId override table, loaded from
-    // WXLItemEntryDisplay.csv. Exists because the client's own in-memory Item.dbc storage layout
-    // (db2::item) is NOT reliably parseable from outside the client (see LookupItemDisplayId) --
-    // this table lets a mapper supply known-correct entry->displayId pairs directly (e.g. pulled
-    // from their own item database/SQL dump) instead of depending on that guesswork. Checked first;
-    // the raw-memory lookup is only a fallback for entries not listed here.
-    static std::unordered_map<uint32_t, uint32_t> g_sidecarItemDisplay;
 
     // Set to the cmo being processed in RebuildAllModels Phase1. OnM2SkinFinalize uses
     // this to apply the filter during a synchronous load that fires kFinalizeSkin inside
@@ -175,19 +140,8 @@ namespace wxl::scripts::equipextension
         bool        defUseGender;
     };
 
-    // Indexed by internal model slot (0-13), matching sub_4f2640's first arg.
-    //
-    // Slots 11-13 (weapons) are new: unlike armor slots, the client already natively
-    // attaches the weapon's own ModelName_1/2 at these attach points, so these entries
-    // mainly matter for (a) sidecar-driven material patches on the native weapon model
-    // and (b) any *additional* attached M2 the sidecar/DBC asks for. Default attach IDs
-    // follow the classic ItemVisual convention: 1=HandRight (mainhand), 2=HandLeft
-    // (offhand/shield), 3/4=ElbowRight/Left, dual-purposed as the ranged weapon + quiver
-    // attach points. Verify against WXL_EQUIP_LOG output for your client build; the
-    // upstream WarcraftXL core hook must also dispatch OnItemSlotChange/OnItemSlotClear
-    // for these WoW equip slots (15/16/17) with a matching modelSlot value for any of
-    // this to fire at all -- see the caveat in the PR/README notes.
-    static const SlotConfig kSlotConfig[14] = {
+    // Indexed by internal model slot (0-10), matching sub_4f2640's first arg.
+    static const SlotConfig kSlotConfig[11] = {
         { "Head",     11,  55, true,  true  }, // 0  HEAD
         { "Shoulder",  6,   5, false, false }, // 1  SHOULDER (Model1=left/6, Model2=right/5)
         { "Shirt",    34,  34, false, false }, // 2  SHIRT
@@ -199,9 +153,6 @@ namespace wxl::scripts::equipextension
         { "Glove",     1,   2, false, false }, // 8  HAND
         { "Cape",     12,  12, false, false }, // 9  BACK
         { "Tabard",   34,  34, false, false }, // 10 TABARD
-        { "Weapon",    1,   1, false, false }, // 11 MAINHAND (HandRight_ItemVisual1)
-        { "Weapon",    2,   2, false, false }, // 12 OFFHAND  (HandLeft_ItemVisual2, also shields)
-        { "Weapon",    3,   4, false, false }, // 13 RANGED   (bow/gun=3, quiver/ammo=4)
     };
     constexpr uint32_t kCollectionAttach = 19;
     constexpr uint32_t kFlagForceModelRaceGender = 0x80;
@@ -218,14 +169,14 @@ namespace wxl::scripts::equipextension
         6,                       // 7  FEET
         7,                       // 8  WRIST
         8,                       // 9  HAND
-        static_cast<uint32_t>(-1), // 10 deferred (FINGER1)
-        static_cast<uint32_t>(-1), // 11 deferred (FINGER2)
-        static_cast<uint32_t>(-1), // 12 deferred (TRINKET1)
-        static_cast<uint32_t>(-1), // 13 deferred (TRINKET2)
+        static_cast<uint32_t>(-1), // 10 deferred
+        static_cast<uint32_t>(-1), // 11 deferred
+        static_cast<uint32_t>(-1), // 12 deferred
+        static_cast<uint32_t>(-1), // 13 deferred
         9,                       // 14 BACK
-        15,                      // 15 MAINHAND
-        16,                      // 16 OFFHAND
-        17,                      // 17 RANGED
+        static_cast<uint32_t>(-1), // 15 deferred (weapons)
+        static_cast<uint32_t>(-1), // 16 deferred (weapons)
+        static_cast<uint32_t>(-1), // 17 deferred (weapons)
         10,                      // 18 TABARD
     };
 
@@ -244,18 +195,6 @@ namespace wxl::scripts::equipextension
             if (!flag) return 0;
             std::fclose(flag);
             return 1;
-        }();
-        return enabled != 0;
-    }
-
-    static bool BoneCopyEnabled() noexcept
-    {
-        static int enabled = []() noexcept -> int {
-            char env[16] = {};
-            const DWORD n = GetEnvironmentVariableA("WXL_EQUIP_BONE_COPY", env, sizeof(env));
-            if (n > 0 && (env[0] == '0' || env[0] == 'n' || env[0] == 'N' ||
-                          env[0] == 'f' || env[0] == 'F')) return 0;
-            return GetFileAttributesA("WarcraftXL_equip_bone_copy.disable") == INVALID_FILE_ATTRIBUTES ? 1 : 0;
         }();
         return enabled != 0;
     }
@@ -305,82 +244,62 @@ namespace wxl::scripts::equipextension
         return v;
     }
 
-    static void* NativeParentGuarded(void* instance) noexcept
+    static uint32_t GuardedMatrixHash(const void* matrix) noexcept
     {
-        if (!instance) return nullptr;
-        void* parent = GuardedReadPtr(reinterpret_cast<uint8_t*>(instance) + m2::kOffInstParent);
-        return parent != instance ? parent : nullptr;
-    }
-
-    static void* FindAncestorWithModelGuarded(void* instance, void* wantedModel) noexcept
-    {
-        if (!instance || !wantedModel) return nullptr;
-        void* seen[32] = {};
-        void* current = NativeParentGuarded(instance);
-        for (uint32_t depth = 0; depth < 32; ++depth)
-        {
-            if (!current) return nullptr;
-            for (uint32_t i = 0; i < depth; ++i) if (seen[i] == current) return nullptr;
-            seen[depth] = current;
-            if (GuardedReadPtr(reinterpret_cast<uint8_t*>(current) + m2::kOffInstModel) == wantedModel)
-                return current;
-            current = NativeParentGuarded(current);
-        }
-        return nullptr;
-    }
-
-    static bool BoneRemapHasMatch(const BoneRemap& remap) noexcept
-    {
-        if (remap.count == 0 || remap.count > 256) return false;
-        for (uint32_t i = 0; i < remap.count; ++i) if (remap.collToChar[i] != 0xFF) return true;
-        return false;
-    }
-
-    static bool BoneRemapMatchesContextsGuarded(const BoneRemap& remap, void* collectionCtx,
-                                                void* characterCtx) noexcept
-    {
-        if (!BoneRemapHasMatch(remap) || !collectionCtx || !characterCtx || collectionCtx == characterCtx ||
-            !remap.collectionModel || !remap.characterModel) return false;
-        return GuardedReadPtr(reinterpret_cast<uint8_t*>(collectionCtx) + m2::kOffInstModel) == remap.collectionModel &&
-               GuardedReadPtr(reinterpret_cast<uint8_t*>(characterCtx) + m2::kOffInstModel) == remap.characterModel;
-    }
-
-    static uint32_t RenderCtxBoneCountGuarded(void* renderCtx) noexcept
-    {
-        if (!renderCtx) return 0;
+        if (!matrix) return 0;
+        uint32_t hash = 2166136261u;
         __try
         {
-            void* model = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(renderCtx) + m2::kOffInstModel);
-            if (!model) return 0;
-            auto* header = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(model) + m2::kOffModelHeader);
-            if (!header) return 0;
-            const uint32_t count = *reinterpret_cast<uint32_t*>(header + m2::kOffHdrBoneCount);
-            return count <= 256 ? count : 0;
+            const auto* words = static_cast<const uint32_t*>(matrix);
+            for (uint32_t i = 0; i < 16; ++i)
+                hash = (hash ^ words[i]) * 16777619u;
         }
-        __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return 0;
+        }
+        return hash;
     }
 
-    static bool CopyRemappedBonesGuarded(uint8_t* dstBuf, uint32_t dstBoneCount,
-                                         const uint8_t* srcBuf, uint32_t srcBoneCount,
-                                         const BoneRemap& remap, void* dstRenderCtx,
-                                         void* srcRenderCtx) noexcept
+    static void ProbeRaidWarriorTextureAnimation(AttachEntry& entry, void* renderCtx) noexcept
     {
-        if (!BoneCopyEnabled())
+        if (entry.texAnimProbeFrames >= 1200 ||
+            !std::strstr(entry.keyBuf, "raidwarriorprogenitor_d_01")) return;
+
+        void* evaluated = GuardedReadPtr(reinterpret_cast<uint8_t*>(renderCtx) + 0xAC);
+        void* matrices  = GuardedReadPtr(reinterpret_cast<uint8_t*>(renderCtx) + 0xB0);
+        const uint32_t hashes[4] = {
+            GuardedMatrixHash(evaluated),
+            GuardedMatrixHash(evaluated ? reinterpret_cast<uint8_t*>(evaluated) + 0x40 : nullptr),
+            GuardedMatrixHash(matrices),
+            GuardedMatrixHash(matrices ? reinterpret_cast<uint8_t*>(matrices) + 0x40 : nullptr)
+        };
+
+        if (entry.texAnimProbeFrames == 0)
+            std::memcpy(entry.texAnimProbeFirst, hashes, sizeof(hashes));
+        else
+            for (uint32_t i = 0; i < 4; ++i)
+                if (hashes[i] && hashes[i] != entry.texAnimProbeFirst[i])
+                    entry.texAnimProbeChanged |= static_cast<uint8_t>(1u << i);
+
+        ++entry.texAnimProbeFrames;
+        if (entry.texAnimProbeFrames == 1 || entry.texAnimProbeFrames == 30 ||
+            entry.texAnimProbeFrames == 90 || entry.texAnimProbeFrames == 300 ||
+            entry.texAnimProbeFrames == 600 || entry.texAnimProbeFrames == 900 ||
+            entry.texAnimProbeFrames == 1200)
         {
-            static bool logged = false;
-            if (!logged)
-            {
-                logged = true;
-                WLOG_WARN("equip-extension: manual collection bone copies disabled for isolation test");
-            }
-            return true;
+            EquipLog("  TexAnimProbe frame=%u key='%s' eval=[%08X %08X] out=[%08X %08X] changed=0x%X",
+                     static_cast<uint32_t>(entry.texAnimProbeFrames), entry.keyBuf,
+                     hashes[0], hashes[1], hashes[2], hashes[3],
+                     static_cast<uint32_t>(entry.texAnimProbeChanged));
         }
-        if (!dstBuf || !srcBuf || dstBuf == srcBuf || !dstRenderCtx || !srcRenderCtx ||
-            remap.count == 0 || remap.count > 256 || dstBoneCount == 0 || srcBoneCount == 0 ||
-            remap.count != dstBoneCount || srcBoneCount > 256 ||
-            !remap.collectionModel || !remap.characterModel ||
-            GuardedReadPtr(reinterpret_cast<uint8_t*>(dstRenderCtx) + m2::kOffInstModel) != remap.collectionModel ||
-            GuardedReadPtr(reinterpret_cast<uint8_t*>(srcRenderCtx) + m2::kOffInstModel) != remap.characterModel)
+    }
+
+    static bool CopyRemappedBonesGuarded(uint8_t* dstBuf,
+                                         const uint8_t* srcBuf,
+                                         const BoneRemap& remap) noexcept
+    {
+        if (!dstBuf || !srcBuf || remap.count == 0 || remap.count > 256)
             return false;
 
         __try
@@ -389,7 +308,6 @@ namespace wxl::scripts::equipextension
             {
                 uint8_t ci = remap.collToChar[bi];
                 if (ci == 0xFF) continue;
-                if (ci >= srcBoneCount) continue;
                 std::memcpy(dstBuf + bi * m2::kBonePaletteStride,
                             srcBuf + ci * m2::kBonePaletteStride,
                             m2::kBonePaletteStride);
@@ -429,8 +347,6 @@ namespace wxl::scripts::equipextension
             void* collM2  = *reinterpret_cast<void**>(collBytes + m2::kOffInstModel);
             void* charM2  = *reinterpret_cast<void**>(charBytes + m2::kOffInstModel);
             if (!collM2 || !charM2) return r;
-            r.collectionModel = collM2;
-            r.characterModel = charM2;
 
             // M2AnimData = raw M2 file buffer = M2FileHeader (at m2_inst+0x150)
             auto* collHdr = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(collM2) + m2::kOffModelHeader);
@@ -446,29 +362,12 @@ namespace wxl::scripts::equipextension
             uint32_t charLutN = *reinterpret_cast<uint32_t*>(charHdr + m2::kOffHdrBoneIdxLutCount);
             int16_t* charLut  = *reinterpret_cast<int16_t**>(charHdr + m2::kOffHdrBoneIdxLutPtr);
 
-          //  EquipLog("  BuildBoneRemap: collN=%u charN=%u collBase=%p charBase=%p charLut=%p",
-          //           collN, charN, collBase, charBase, charLut);
-          //  if (!collBase || collN == 0 || collN > 256 || charN == 0 || charN > 256) return r;
+            EquipLog("  BuildBoneRemap: collN=%u charN=%u collBase=%p charBase=%p charLut=%p",
+                     collN, charN, collBase, charBase, charLut);
+            if (!collBase || collN == 0 || collN > 256) return r;
             r.count = static_cast<uint16_t>(collN);
 
-            // Pass 1a: bone name CRC match for remaining unmatched bones
-            if (charBase)
-            {
-                for (uint32_t i = 0; i < collN; ++i)
-                {
-                    if (r.collToChar[i] != 0xFF) continue;
-                    uint32_t collCrc = *reinterpret_cast<uint32_t*>(collBase + i * m2::kBoneStride + m2::kOffBoneNameCrc);
-                    if (collCrc == 0) continue;
-                    for (uint32_t j = 0; j < charN && j < 255; ++j)
-                    {
-                        uint32_t charCrc = *reinterpret_cast<uint32_t*>(charBase + j * m2::kBoneStride + m2::kOffBoneNameCrc);
-                        if (charCrc == collCrc) { r.collToChar[i] = static_cast<uint8_t>(j); break; }
-                    }
-                }
-            }
-
-
-            // Pass 1b: match by key_bone_id scan of char bone array
+            // Pass 1a: match by key_bone_id scan of char bone array
             if (charBase)
             {
                 for (uint32_t i = 0; i < collN; ++i)
@@ -486,7 +385,7 @@ namespace wxl::scripts::equipextension
                 }
             }
 
-            // Pass 1c: BoneIndicesByID LUT for unmatched bones
+            // Pass 1b: BoneIndicesByID LUT for unmatched bones
             if (charLut)
             {
                 for (uint32_t i = 0; i < collN; ++i)
@@ -495,13 +394,28 @@ namespace wxl::scripts::equipextension
                     int32_t key = *reinterpret_cast<int32_t*>(collBase + i * m2::kBoneStride + m2::kOffBoneKeyId);
                     if (key < 0 || static_cast<uint32_t>(key) >= charLutN) continue;
                     int16_t ci = charLut[key];
-                    if (ci >= 0 && static_cast<uint32_t>(ci) < charN && ci < 255)
-                        r.collToChar[i] = static_cast<uint8_t>(ci);
+                    if (ci >= 0) r.collToChar[i] = static_cast<uint8_t>(ci);
                 }
             }
 
-            // Accessory chains in paper-doll collection models can be deeper than eight bones.
-            for (uint32_t pass = 0; pass < collN; ++pass)
+            // Pass 1c: bone name CRC match for remaining unmatched bones
+            if (charBase)
+            {
+                for (uint32_t i = 0; i < collN; ++i)
+                {
+                    if (r.collToChar[i] != 0xFF) continue;
+                    uint32_t collCrc = *reinterpret_cast<uint32_t*>(collBase + i * m2::kBoneStride + m2::kOffBoneNameCrc);
+                    if (collCrc == 0) continue;
+                    for (uint32_t j = 0; j < charN && j < 255; ++j)
+                    {
+                        uint32_t charCrc = *reinterpret_cast<uint32_t*>(charBase + j * m2::kBoneStride + m2::kOffBoneNameCrc);
+                        if (charCrc == collCrc) { r.collToChar[i] = static_cast<uint8_t>(j); break; }
+                    }
+                }
+            }
+
+            // Pass 2: propagate matched values down unmatched parent chains (up to 8 iterations)
+            for (int pass = 0; pass < 8; ++pass)
             {
                 bool changed = false;
                 for (uint32_t i = 0; i < collN; ++i)
@@ -742,7 +656,7 @@ namespace wxl::scripts::equipextension
     {
         if (!slot || !*slot) return static_cast<uint32_t>(-1);
         uint32_t numeric = 0;
-        if (ParseU32(slot, &numeric) && numeric < 14) return numeric;
+        if (ParseU32(slot, &numeric) && numeric < 11) return numeric;
 
         if (StartsWithCI(slot, "Head")) return 0;
         if (StartsWithCI(slot, "Shoulder")) return 1;
@@ -755,14 +669,6 @@ namespace wxl::scripts::equipextension
         if (StartsWithCI(slot, "Glove") || StartsWithCI(slot, "Hand")) return 8;
         if (StartsWithCI(slot, "Cape") || StartsWithCI(slot, "Back") || StartsWithCI(slot, "Cloak")) return 9;
         if (StartsWithCI(slot, "Tabard")) return 10;
-        // Weapon slots. Bare "Weapon" is intentionally left unmapped (returns -1, i.e.
-        // "any slot") since a display ID is normally only ever equipped in one weapon
-        // slot anyway; use the specific names below when a display can appear in more
-        // than one hand (e.g. a shield display that could be Offhand vs. Ranged).
-        if (StartsWithCI(slot, "MainHand") || StartsWithCI(slot, "Main")) return 15;
-        if (StartsWithCI(slot, "OffHand") || StartsWithCI(slot, "Off") || StartsWithCI(slot, "Shield")) return 16;
-        if (StartsWithCI(slot, "Ranged") || StartsWithCI(slot, "Bow") || StartsWithCI(slot, "Gun")
-            || StartsWithCI(slot, "Quiver") || StartsWithCI(slot, "Ammo")) return 17;
         return static_cast<uint32_t>(-1);
     }
 
@@ -902,7 +808,7 @@ namespace wxl::scripts::equipextension
     {
         static const char* kFolders[] = {
             "Head", "Shoulder", "Shirt", "Chest", "Waist", "Leg", "Foot",
-            "Bracer", "Glove", "Cape", "Tabard", "Collections", "Weapon",
+            "Bracer", "Glove", "Cape", "Tabard", "Collections",
         };
 
         for (const char* known : kFolders)
@@ -970,9 +876,6 @@ namespace wxl::scripts::equipextension
             case 4:  // Waist / 3D belts
             case 9:  // Back/cape
             case 10: // Tabard
-            case 15: // MainHand
-            case 16: // OffHand
-            case 17: // Ranged
                 return true;
             default:
                 return false;
@@ -1197,46 +1100,6 @@ namespace wxl::scripts::equipextension
             EquipLog("material sidecar loaded '%s' rows=%u", path, loaded);
     }
 
-    // WXLItemEntryDisplay.csv columns: ItemEntry, DisplayID. Both required; malformed or duplicate
-    // rows for the same ItemEntry keep the first value seen and log the collision.
-    static void LoadItemDisplaySidecarFile(const char* path)
-    {
-        std::vector<std::string> lines;
-        if (!ReadSidecarLines(path, lines)) return;
-
-        const std::vector<std::string> header = ParseCsvLine(lines[0].c_str());
-        const int cEntry = FindCsvColumn(header, "ItemEntry");
-        int cDisplay = FindCsvColumn(header, "DisplayID");
-        if (cDisplay < 0) cDisplay = FindCsvColumn(header, "DisplayId");
-        if (cEntry < 0 || cDisplay < 0)
-        {
-            EquipLog("item-display sidecar '%s': missing ItemEntry or DisplayID column", path);
-            return;
-        }
-
-        uint32_t loaded = 0;
-        for (size_t lineIndex = 1; lineIndex < lines.size(); ++lineIndex)
-        {
-            if (lines[lineIndex].empty()) continue;
-            const std::vector<std::string> row = ParseCsvLine(lines[lineIndex].c_str());
-            uint32_t itemEntry = 0, displayId = 0;
-            if (!ParseU32(CsvField(row, cEntry), &itemEntry) || itemEntry == 0) continue;
-            if (!ParseU32(CsvField(row, cDisplay), &displayId) || displayId == 0) continue;
-
-            auto ins = g_sidecarItemDisplay.emplace(itemEntry, displayId);
-            if (!ins.second && ins.first->second != displayId)
-            {
-                EquipLog("item-display sidecar '%s': itemEntry=%u already mapped to displayId=%u, "
-                         "ignoring duplicate row displayId=%u", path, itemEntry, ins.first->second, displayId);
-                continue;
-            }
-            ++loaded;
-        }
-
-        if (loaded)
-            EquipLog("item-display sidecar loaded '%s' rows=%u", path, loaded);
-    }
-
     static void LoadSidecarModels()
     {
         if (g_sidecarLoaded) return;
@@ -1246,8 +1109,6 @@ namespace wxl::scripts::equipextension
         LoadSidecarFile("DBFilesClient\\WXLItemDisplayModels.csv");
         LoadMaterialSidecarFile("WXLItemDisplayModelMaterials.csv");
         LoadMaterialSidecarFile("DBFilesClient\\WXLItemDisplayModelMaterials.csv");
-        LoadItemDisplaySidecarFile("WXLItemEntryDisplay.csv");
-        LoadItemDisplaySidecarFile("DBFilesClient\\WXLItemEntryDisplay.csv");
 
         WIN32_FIND_DATAA fd = {};
         HANDLE h = FindFirstFileA("Data\\*.MPQ", &fd);
@@ -1264,17 +1125,13 @@ namespace wxl::scripts::equipextension
                 path += fd.cFileName;
                 path += "\\DBFilesClient\\WXLItemDisplayModelMaterials.csv";
                 LoadMaterialSidecarFile(path.c_str());
-                path = "Data\\";
-                path += fd.cFileName;
-                path += "\\DBFilesClient\\WXLItemEntryDisplay.csv";
-                LoadItemDisplaySidecarFile(path.c_str());
             }
             while (FindNextFileA(h, &fd));
             FindClose(h);
         }
 
-        EquipLog("sidecar table ready: displays=%zu materialDisplays=%zu itemEntryDisplays=%zu",
-                 g_sidecarModels.size(), g_sidecarMaterials.size(), g_sidecarItemDisplay.size());
+        EquipLog("sidecar table ready: displays=%zu materialDisplays=%zu",
+                 g_sidecarModels.size(), g_sidecarMaterials.size());
     }
 
     // ─── Path builders ────────────────────────────────────────────────────────────
@@ -1449,11 +1306,9 @@ namespace wxl::scripts::equipextension
                                   StartsWithCI(m.texture, "__hide__") ||
                                   StartsWithCI(m.texture, "hide");
             const bool slotTargetMode = ContainsCI(m.targetMode, "SlotGeosets");
-            const bool skinMapTargetMode = ContainsCI(m.targetMode, "SkinMapOnly");
             const bool hasTargets =
                 m.targetBatchIndexes[0] || m.targetSkinSectionIds[0] ||
-                ((slotTargetMode || skinMapTargetMode) &&
-                 (m.batchIndexes[0] || m.skinSectionIds[0]));
+                (slotTargetMode && (m.batchIndexes[0] || m.skinSectionIds[0]));
             if (!hasTargets && !edgeFadeHide) continue;
             if (!isCollection && !hideMode && m.layer == 0 && m.textureType == 2) continue;
             return true;
@@ -1494,9 +1349,8 @@ namespace wxl::scripts::equipextension
             if (!isCollection && !hideMode && m.layer == 0 && m.textureType == 2) continue;
 
             const bool slotTargetMode = ContainsCI(m.targetMode, "SlotGeosets");
-            const bool skinMapTargetMode = ContainsCI(m.targetMode, "SkinMapOnly");
             const bool collectionSkinMapTargets =
-                (isCollection || skinMapTargetMode) && m.batchIndexes[0] && !edgeFadeHide;
+                isCollection && m.batchIndexes[0] && !edgeFadeHide;
             const char* targetBatches = collectionSkinMapTargets
                 ? m.batchIndexes
                 : FirstNonEmpty(m.targetBatchIndexes, slotTargetMode ? m.batchIndexes : "");
@@ -1538,101 +1392,6 @@ namespace wxl::scripts::equipextension
             out[used] = '\0';
         }
     }
-
-static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
-                                                 uint32_t displayId,
-                                                 uint32_t modelColumn,
-                                                 uint32_t partIndex,
-                                                 const char* modelName,
-                                                 const char* raceCode,
-                                                 const char* genderStr,
-                                                 const char* slotFolder,
-                                                 bool isCollection,
-                                                 const char* customFolder,
-                                                 const char* modelStem)
-{
-    if (!out || outSz == 0) return;
-    out[0] = '\0';
-    auto it = g_sidecarMaterials.find(displayId);
-    if (it == g_sidecarMaterials.end()) return;
-
-    // normalize stem
-    std::string normStem;
-    if (modelStem && *modelStem) {
-        normStem = modelStem;
-        auto p = normStem.find_last_of("\\/");
-        if (p != std::string::npos) normStem = normStem.substr(p + 1);
-        p = normStem.find_last_of('.');
-        if (p != std::string::npos) normStem = normStem.substr(0, p);
-    }
-
-    size_t used = 0;
-    for (const SidecarMaterialEntry& m : it->second)
-    {
-        // prefer explicit match, but allow stem match
-        bool matMatch = MaterialEntryMatches(m, modelColumn, partIndex, modelName);
-        bool stemMatch = false;
-        if (m.model[0] && !normStem.empty()) {
-            std::string mstem = m.model;
-            auto p = mstem.find_last_of("\\/");
-            if (p != std::string::npos) mstem = mstem.substr(p + 1);
-            p = mstem.find_last_of('.');
-            if (p != std::string::npos) mstem = mstem.substr(0, p);
-            stemMatch = (_stricmp(mstem.c_str(), normStem.c_str()) == 0);
-        }
-        if (!matMatch && !stemMatch) continue;
-        if (!m.texture[0]) continue;
-
-        const bool hideMode = ContainsCI(m.targetMode, "Hide") ||
-                              StartsWithCI(m.texture, "__hide__") ||
-                              StartsWithCI(m.texture, "hide");
-
-        // batchIndexes/skinSectionIds are only valid as a targeting fallback when the row
-        // explicitly opts in via targetMode -- otherwise they may be geoset-filter columns
-        // repurposed for a different piece, and blindly wiring them into the combo-replace
-        // pass below can point a blend/glow layer at the wrong batch, which shows up as the
-        // OBJECT_SKIN texture bleeding through as the base instead of the intended layer.
-        // This mirrors HasTargetedMaterialRows/BuildMaterialPatchSpec's gating for armor rows.
-        const bool slotTargetMode = ContainsCI(m.targetMode, "SlotGeosets");
-        const bool skinMapTargetMode = ContainsCI(m.targetMode, "SkinMapOnly");
-        const char* targetBatches = FirstNonEmpty(
-            m.targetBatchIndexes, (slotTargetMode || skinMapTargetMode) ? m.batchIndexes : "");
-        const char* targetSections = FirstNonEmpty(
-            m.targetSkinSectionIds, (slotTargetMode || skinMapTargetMode) ? m.skinSectionIds : "");
-        if (!targetBatches[0] && !targetSections[0] && !hideMode) continue;
-
-        // build tex path using normalized stem
-        char texPath[264] = {};
-        if (hideMode)
-        {
-            std::strncpy(texPath, "__hide__", sizeof(texPath) - 1);
-            texPath[sizeof(texPath) - 1] = '\0';
-        }
-        else
-        {
-            const char* folder = m.folder[0] ? m.folder : customFolder;
-            BuildTexPath(texPath, sizeof(texPath), m.texture, raceCode, genderStr, 0,
-                         slotFolder, isCollection, folder, normStem.c_str());
-        }
-        if (!texPath[0]) continue;
-
-        const uint32_t textureType = m.textureType == static_cast<uint32_t>(-1) ? 0xffffffffu : m.textureType;
-        char item[768];
-        int n = std::snprintf(item, sizeof(item), "%s%u:%u:%s:%s=%s",
-                              used ? "|" : "", m.layer, textureType,
-                              targetBatches ? targetBatches : "", targetSections ? targetSections : "", texPath);
-        if (n <= 0) continue;
-        const size_t len = static_cast<size_t>(n);
-        if (len >= sizeof(item) || used + len >= outSz) break;
-        std::memcpy(out + used, item, len);
-        used += len;
-        out[used] = '\0';
-
-        EquipLog("equip-extension: weapon fallback matched display=%u model='%s' texture='%s' layer=%u",
-                 displayId, m.model, m.texture, m.layer);
-    }
-}
-
 
     // ─── Geoset filter ────────────────────────────────────────────────────────────
 
@@ -1747,17 +1506,8 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
         EquipLog("  RebuildAllModels: %zu entries, subObj=0x%p owner28=0x%p",
                  entries.size(), subObj, owner28);
 
-        // Reset all state tied to the previous render context.
-        for (auto& e : entries)
-        {
-            e.renderCtx = nullptr;
-            e.subObj = subObj;
-            e.boneRemap = {};
-            e.perFrameLogged = false;
-            e.charSweepApplied = false;
-            e.bbpLogDone = false;
-            e.cloneBbpLogDone = false;
-        }
+        // Reset all cached render_ctxes, stamp current subObj, reset per-frame log flag.
+        for (auto& e : entries) { e.renderCtx = nullptr; e.subObj = subObj; e.perFrameLogged = false; }
 
         // Pre-phase: build virtual paths for collection entries and populate the serve table.
         // Each unique (keyBuf, attachId, texBuf) collection group gets one merged geoset filter and one
@@ -1935,10 +1685,8 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
                      i, e.attachId, rctx, subInitFlags, (int)isCollection);
             gm2::AttachToScene(rctx, subObj, e.attachId, isCollection);
 
-            void* nativeParent = NativeParentGuarded(rctx);
             BoneRemap remap = BuildBoneRemapGuarded(rctx, subObj);
-            EquipLog("  Phase3[%zu] boneRemap.count=%u requestedParent=0x%p nativeParent=0x%p",
-                     i, (uint32_t)remap.count, subObj, nativeParent);
+            EquipLog("  Phase3[%zu] boneRemap.count=%u", i, (uint32_t)remap.count);
 
             // Propagate boneRemap to siblings sharing (keyBuf, attachId, texBuf).
             for (auto& e2 : entries)
@@ -1992,302 +1740,11 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
         }
     }
 
-    // Best-effort native fallback only -- see the sidecar-first note on LookupItemDisplayId below.
-    // Tries db2::item::kIdTable as a raw record* table indexed by (id - minId), same convention as
-    // db2::map / db2::chrraces in this same file, not a funneled accessor like itemdisplayinfo has.
-    //
-    // Both interpretations tried so far (pointer-array indirection, then flat/contiguous inline
-    // records at kOffDisplayInfoId=0x14) have failed their own self-check in the field: reading back
-    // record[0] does not equal itemEntry, and the failure is a genuine mismatched value (not a guard
-    // fault), so the record IS pointing at readable memory -- just not at the row we think, or the
-    // client's compacted per-item cache doesn't redundantly store the ID at field 0 the way a raw
-    // DBC row would (in which case this self-check can't validate the row at all, correct offset or
-    // not). Diagnosing this further needs a live memory correlation against a known-good (itemEntry,
-    // displayId) pair -- when WXL_EQUIP_LOG is enabled, this dumps a hex window around the computed
-    // candidate address so that can be done by inspection instead of more blind guessing.
-    static uint32_t LookupItemDisplayIdNative(uint32_t itemEntry)
-    {
-        int32_t minId = static_cast<int32_t>(GuardedReadU32(reinterpret_cast<void*>(db2::item::kMinId)));
-        int32_t maxId = static_cast<int32_t>(GuardedReadU32(reinterpret_cast<void*>(db2::item::kMaxId)));
-        if (static_cast<int32_t>(itemEntry) < minId || static_cast<int32_t>(itemEntry) > maxId)
-        {
-            EquipLog("  LookupItemDisplayIdNative: entry=%u out of range [%d,%d] "
-                     "(min/maxId themselves may be stale for this build)", itemEntry, minId, maxId);
-            return 0;
-        }
-
-        uint8_t* record = reinterpret_cast<uint8_t*>(db2::item::kIdTable)
-                         + (itemEntry - static_cast<uint32_t>(minId)) * db2::item::kRecordSize;
-
-        uint32_t selfId = GuardedReadU32(record + 0x00);
-        if (selfId != itemEntry)
-        {
-            EquipLog("  LookupItemDisplayIdNative: entry=%u SELF-CHECK MISMATCH record[0]=%u -- "
-                     "record pointer/indexing is wrong, not just the DisplayInfoID offset", itemEntry, selfId);
-            if (EquipLogEnabled())
-            {
-                // Dump 16 aligned uint32 words (-16..+48 bytes around the candidate record) so a
-                // known-good (itemEntry, displayId) pair can be located by eye. Each word is read
-                // independently guarded, so one bad word can't blank out the rest of the dump.
-                char hex[256] = {};
-                char* p = hex;
-                char* end = hex + sizeof(hex) - 4;
-                for (int base = -16; base < 48 && p < end; base += 4)
-                {
-                    uint32_t word = GuardedReadU32(record + base);
-                    for (int b = 0; b < 4 && p < end; ++b)
-                    {
-                        uint8_t byteVal = static_cast<uint8_t>((word >> (b * 8)) & 0xFF);
-                        p += std::snprintf(p, 4, "%02X ", byteVal);
-                    }
-                }
-                EquipLog("  LookupItemDisplayIdNative: hex[-16..+48) around record=0x%p (LE words): %s",
-                         record, hex);
-            }
-            return 0;
-        }
-
-        constexpr size_t kOffDisplayInfoId = 0x14; // unverified -- see comment above
-        uint32_t displayId = GuardedReadU32(record + kOffDisplayInfoId);
-        EquipLog("  LookupItemDisplayIdNative: entry=%u -> displayId=%u", itemEntry, displayId);
-        return displayId;
-    }
-
-    // Resolves a raw item entry id to its ItemDisplayInfo display id.
-    //
-    // Checks the WXLItemEntryDisplay.csv sidecar override table first -- populate it with known-good
-    // (ItemEntry, DisplayID) pairs from your own item database/SQL dump and this is a guaranteed-correct
-    // O(1) lookup that never touches guesswork about the client's in-memory Item.dbc layout. Falls back
-    // to LookupItemDisplayIdNative only for entries not listed there.
-    static uint32_t LookupItemDisplayId(uint32_t itemEntry)
-    {
-        LoadSidecarModels(); // no-op after the first call
-        auto it = g_sidecarItemDisplay.find(itemEntry);
-        if (it != g_sidecarItemDisplay.end())
-        {
-            EquipLog("  LookupItemDisplayId: entry=%u -> displayId=%u (sidecar override)",
-                     itemEntry, it->second);
-            return it->second;
-        }
-        return LookupItemDisplayIdNative(itemEntry);
-    }
-
     // ─── Event handler implementations ───────────────────────────────────────────
-
-    // Tracks weapon-visual field changes in g_weaponAttached and, once the item entry resolves to a
-    // real ItemDisplayInfo record, registers a baked-texture/material patch for the weapon model the
-    // client itself already loads/attaches natively, via a single VPathPopulateGlobal call that can
-    // do either or both of:
-    //   1. Base ModelTexture_1/2 -- baked directly into the model's own texture-unit table
-    //      (WEAPON_BLADE/OBJECT_SKIN promoted to HARDCODED) the same way VPathPopulate does for a
-    //      freshly-attached armor piece. Vanilla 3.3.5a only auto-binds ModelTexture_1/2 natively for
-    //      Head/Shoulder; for weapons nothing else does it, which is why an otherwise-correctly-
-    //      resolved weapon renders with a blank/white texture.
-    //   2. Sidecar material patching (WXLItemDisplayModelMaterials.csv) -- extra layers beyond
-    //      ModelTexture_1/2 (glow, tint, etc.).
-    // Both are keyed on the model's own real path, not a per-wearer mangled name, so the first
-    // registration for a given displayId covers every subsequent wearer for the rest of the session;
-    // there's nothing left to do at render time (no PerFrame render-context matching, no BindTexSlot
-    // call) since the served bytes already have the texture baked in on the very first load.
-    // owner28 ("the real CMO", same object RebuildAllModels derives from cmo for armor) is resolved
-    // here when available, with a PerFrame retry sweep below for the case where the scene node's
-    // owner back-pointer isn't initialised yet at the time this fires.
-    void EquipExtension::OnWeaponVisualChange(const ev::WeaponVisualChangeArgs& a)
-    {
-        static const char* kSlotNames[3] = { "mainhand", "offhand", "ranged" };
-        if (a.slot >= 3) return; // defensive; core only emits 0/1/2
-        const char* slotName = kSlotNames[a.slot];
-
-        // wxl::game::unit::Model() dereferences unit->model unguarded. a.unit is derived generically
-        // (any object writing field 0x139/0x13B/0x13D, not verified safe for every possible object
-        // type in the game, only proven correct for our own player object) -- read it guarded instead.
-        void* subObj = a.unit
-            ? GuardedReadPtr(reinterpret_cast<uint8_t*>(a.unit) + unit::kUnitModelField)
-            : nullptr;
-        if (!subObj)
-        {
-            EquipLog("*** OnWeaponVisualChange slot=%u(%s) itemEntry=%u unit=0x%p -- null model, skip",
-                     a.slot, slotName, a.itemEntry, a.unit);
-            return;
-        }
-
-        void* owner28 = GuardedReadPtr(reinterpret_cast<uint8_t*>(subObj) + m2::kOffSceneNodeOwner);
-
-        auto& entry = g_weaponAttached[subObj][a.slot];
-        entry.slot      = a.slot;
-        entry.itemEntry = a.itemEntry;
-        entry.subObj    = subObj;
-        entry.owner28   = owner28;
-        entry.renderCtx = nullptr;
-
-        EquipLog("*** OnWeaponVisualChange slot=%u(%s) itemEntry=%u unit=0x%p subObj=0x%p owner28=0x%p",
-                 a.slot, slotName, a.itemEntry, a.unit, subObj, owner28);
-
-        if (a.itemEntry == 0)
-            return; // slot cleared; nothing to resolve
-
-        uint32_t displayId = LookupItemDisplayId(a.itemEntry);
-        if (displayId == 0)
-            return;
-
-        // Same ItemDisplayInfo lookup OnItemSlotChange already uses for armor, just fed a
-        // self-resolved displayId instead of one read off itemDataPtr.
-        alignas(4) uint8_t dispBuf[db2::itemdisplayinfo::kRecordSize] = {};
-        uint32_t ok = Native<db2::itemdisplayinfo::LookupFn>(db2::itemdisplayinfo::kLookup)(
-            reinterpret_cast<void*>(db2::itemdisplayinfo::kStorageObject), nullptr, displayId, dispBuf);
-        if (!ok)
-        {
-            EquipLog("  weapon ItemDisplayInfo lookup FAILED (displayId=%u)", displayId);
-            return;
-        }
-
-        const char* modelName1 = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffModel1);
-        const char* modelName2 = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffModel2);
-        const char* texName1   = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffTex1);
-        const char* texName2   = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffTex2);
-
-        EquipLog("  weapon model resolved: displayId=%u model1='%s' model2='%s' tex1='%s' tex2='%s'",
-                 displayId,
-                 modelName1 ? modelName1 : "(null)", modelName2 ? modelName2 : "(null)",
-                 texName1 ? texName1 : "(null)", texName2 ? texName2 : "(null)");
-
-        // ─── Sidecar material patching for the native weapon model ──────────────────
-        //
-        // Unlike armor, weapons don't go through AttachEntry/GetRenderCtx here: the client already
-        // natively resolves ModelName_1/2 off ItemDisplayInfo and loads/attaches that M2 itself at
-        // AT_HandRight/AT_HandLeft (and the ranged equivalents). There's nothing for this module to
-        // attach. What sidecar WXLItemDisplayModelMaterials.csv rows *can* still do is patch extra
-        // material/texture layers directly into that same M2's bytes -- glow, edgefade, tint overlays,
-        // anything ModelTexture_1/2 alone can't express -- via VPathPopulateGlobal, which registers a
-        // patched version of the model under its own real (unmangled) archive path. Every future load
-        // of that exact path, by any character, is transparently served the patched bytes; no new
-        // model needs to be attached and no AttachEntry/GetRenderCtx/BindTexSlot plumbing is needed.
-        //
-        // This only works because the patch is keyed on the model's own path, not on a per-wearer
-        // mangled "_wxl_" name (that's what VPathPopulate/AttachEntry are for). That's exactly right
-        // for weapons: the extra layer is a property of the weapon model itself, not of who's holding
-        // it, so a single global registration the first time any player equips displayId covers every
-        // subsequent equip by anyone.
-        LoadSidecarModels(); // no-op after the first call; ensures the materials sidecar is in memory
-
-        const char* icon2str = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffIcon2);
-        uint32_t icon2flags = 0;
-        char customFolder[64] = {};
-        if (icon2str && reinterpret_cast<uintptr_t>(icon2str) > 0x10000
-            && *icon2str && (*icon2str == ':' || (*icon2str >= '0' && *icon2str <= '9')))
-        {
-            uint32_t dummyA_l = 0, dummyA_r = 0, dummyB_l = 0, dummyB_r = 0;
-            ParseIcon2(icon2str, &dummyA_l, &dummyA_r, &dummyB_l, &dummyB_r,
-                       &icon2flags, customFolder, sizeof(customFolder));
-        }
-
-        // Weapon models are not race/gender suffixed by default (matches kSlotConfig's Weapon rows,
-        // defUseRace=defUseGender=false); Icon2 flag 0x80 can still force it for an oddball retail
-        // export that does need per-race/gender weapon variants.
-        const uint32_t pathFlags = (icon2flags & kFlagForceModelRaceGender) ? 0u : (0x2u | 0x4u);
-        const bool needsRaceGender = (pathFlags & (0x2u | 0x4u)) != (0x2u | 0x4u);
-
-        // Only resolve ChrRaces (via owner28, the same "real CMO" pointer the armor path calls cmo)
-        // when a forced-race/gender weapon path could actually need it -- the common case never
-        // touches this and keeps raceCode/genderStr as empty, unused strings.
-        const char* raceCode  = "";
-        const char* genderStr = "";
-        if (needsRaceGender && owner28)
-        {
-            uint32_t raceId = GuardedReadU32(reinterpret_cast<uint8_t*>(owner28) + m2::kOffCmoRace);
-            uint32_t low    = *reinterpret_cast<uint32_t*>(db2::chrraces::kMinId);
-            uint32_t high   = *reinterpret_cast<uint32_t*>(db2::chrraces::kMaxId);
-            if (raceId >= low && raceId <= high)
-            {
-                uint8_t* idTable = *reinterpret_cast<uint8_t**>(db2::chrraces::kIdTable);
-                void* chrRec = *reinterpret_cast<void**>(idTable + (raceId - low) * sizeof(void*));
-                if (chrRec)
-                    raceCode = *reinterpret_cast<const char**>(
-                        reinterpret_cast<uint8_t*>(chrRec) + db2::chrraces::kOffRecordPrefix);
-            }
-            uint32_t genderIdx = GuardedReadU32(reinterpret_cast<uint8_t*>(owner28) + m2::kOffCmoGender);
-            genderStr = *reinterpret_cast<const char**>(db2::genderstrings::kTable + genderIdx * sizeof(void*));
-            if (!raceCode) raceCode = "";
-            if (!genderStr) genderStr = "";
-        }
-
-        static const uint32_t kWeaponModelSlotIndex[3] = { 11, 12, 13 }; // main/off/ranged -> kSlotConfig
-        const SlotConfig& wcfg = kSlotConfig[kWeaponModelSlotIndex[a.slot]];
-
-        auto patchWeaponModel = [&](const char* modelName, const char* texName, uint32_t modelColumn)
-        {
-            if (!modelName || !*modelName) return;
-
-            // Defensive ":geosets" strip -- collection-style suffixes aren't meaningful here since
-            // we're patching the existing native model in place, not filtering attached geometry.
-            char stem[264];
-            const char* colon = std::strchr(modelName, ':');
-            size_t len = colon ? static_cast<size_t>(colon - modelName) : std::strlen(modelName);
-            if (len >= sizeof(stem)) len = sizeof(stem) - 1;
-            std::memcpy(stem, modelName, len);
-            stem[len] = '\0';
-            if (!stem[0]) return;
-
-            if (needsRaceGender && (!*raceCode || !*genderStr))
-            {
-                EquipLog("  weapon patch: model=%u '%s' -- forced race/gender path requested "
-                         "(Icon2 flag 0x80) but race/gender could not be resolved, skipping", modelColumn, stem);
-                return;
-            }
-
-            char modelPath[264];
-            BuildSlotPath(modelPath, stem, raceCode, genderStr, pathFlags, wcfg.folder, false,
-                          customFolder[0] ? customFolder : nullptr);
-
-            // Base ModelTexture_N -- baked directly into the model's own texture-unit table
-            // (WEAPON_BLADE/OBJECT_SKIN promoted to HARDCODED, same as VPathPopulate does for a
-            // freshly-attached armor piece) rather than bound at runtime. Vanilla 3.3.5a only
-            // auto-binds ModelTexture_1/2 natively for Head/Shoulder; for weapons nothing else
-            // does it, which is why an otherwise-correctly-resolved weapon renders with a blank/
-            // white texture. Baking it into the served bytes means the very first load already has
-            // the right texture -- no per-frame render-context matching or BindTexSlot call needed.
-            char texPath[264] = {};
-            if (texName && *texName)
-                BuildTexPath(texPath, sizeof(texPath), texName, raceCode, genderStr,
-                             pathFlags, wcfg.folder, false,
-                             customFolder[0] ? customFolder : nullptr, stem);
-
-            // Sidecar material patch (WXLItemDisplayModelMaterials.csv) -- extra layers beyond
-            // ModelTexture_1/2 (glow, tint, edgefade...). Independent of texPath above; either or
-            // both can be empty and VPathPopulateGlobal just skips whichever step has nothing to do.
-            char matTexSpec[2048] = {};
-            BuildMaterialPatchSpecWeaponFallback(matTexSpec, sizeof(matTexSpec), displayId, modelColumn, 0, stem,
-                                   raceCode, genderStr, wcfg.folder, false,
-                                   customFolder[0] ? customFolder : nullptr, stem);
-            if (!matTexSpec[0])
-                EquipLog("  weapon patch: model=%u '%s' -- no material sidecar rows", modelColumn, stem);
-
-            if (!texPath[0] && !matTexSpec[0])
-            {
-                EquipLog("  weapon patch: model=%u '%s' -- nothing to bake (no ModelTexture_N, "
-                         "no material sidecar rows)", modelColumn, stem);
-                return;
-            }
-
-            bool registered = VPathPopulateGlobal(modelPath, texPath[0] ? texPath : nullptr,
-                                                   matTexSpec[0] ? matTexSpec : nullptr);
-            EquipLog("  weapon patch: model=%u path='%s' tex='%s' spec='%s' registered=%d",
-                     modelColumn, modelPath, texPath, matTexSpec, registered ? 1 : 0);
-        };
-
-        patchWeaponModel(modelName1, texName1, 0);
-        patchWeaponModel(modelName2, texName2, 1);
-
-        // TODO: attaching an *additional* M2 to a weapon (as opposed to patching the one the client
-        // already loads) still needs the same three pieces the old comment here described: a real
-        // attach-point RE pass for weapon-specific AT_ ids, SafeGetRenderCtx(owner28, path), and the
-        // BindTexSlot/AttachToScene sequence the armor path uses. Out of scope for the baked-texture
-        // and material-patch features above, neither of which need it.
-    }
 
     void EquipExtension::OnItemSlotChange(const ev::ItemSlotChangeArgs& a)
     {
-        if (a.modelSlot >= 14) return;
+        if (a.modelSlot >= 11) return;
         const SlotConfig& cfg = kSlotConfig[a.modelSlot];
 
         void* cmo = a.charModelObj;
@@ -2314,30 +1771,25 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
         uint32_t ok = Native<db2::itemdisplayinfo::LookupFn>(db2::itemdisplayinfo::kLookup)(
             reinterpret_cast<void*>(db2::itemdisplayinfo::kStorageObject),
             nullptr, displayId, dispBuf);
-        const char* modelName1 = nullptr;
-        const char* modelName2 = nullptr;
-        const char* texName1   = nullptr;
-        const char* texName2   = nullptr;
-        const char* icon2str   = nullptr;
-        if (ok)
-        {
-            modelName1 = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffModel1);
-            modelName2 = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffModel2);
-            texName1   = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffTex1);
-            texName2   = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffTex2);
-            icon2str   = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffIcon2);
-            EquipLog("  DBC ok: model1='%s' model2='%s' tex1='%s' tex2='%s' icon2ptr=0x%p icon2='%s'",
-                     modelName1 ? modelName1 : "(null)", modelName2 ? modelName2 : "(null)",
-                     texName1 ? texName1 : "(null)", texName2 ? texName2 : "(null)",
-                     static_cast<const void*>(icon2str),
-                     (icon2str && reinterpret_cast<uintptr_t>(icon2str) > 0x10000 && *icon2str)
-                         ? icon2str : "(empty/invalid)");
-        }
-        else
+        if (!ok)
         {
             EquipLog("  DBC lookup FAILED (displayId=%u not found)", displayId);
             return;
         }
+
+        const char* modelName1 = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffModel1);
+        const char* modelName2 = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffModel2);
+        const char* texName1   = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffTex1);
+        const char* texName2   = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffTex2);
+        const char* icon2str   = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffIcon2);
+
+        EquipLog("  DBC ok: model1='%s' model2='%s' tex1='%s' tex2='%s' icon2ptr=0x%p icon2='%s'",
+                 modelName1 ? modelName1 : "(null)",
+                 modelName2 ? modelName2 : "(null)",
+                 texName1   ? texName1   : "(null)",
+                 texName2   ? texName2   : "(null)",
+                 static_cast<const void*>(icon2str),
+                 (icon2str && reinterpret_cast<uintptr_t>(icon2str) > 0x10000 && *icon2str) ? icon2str : "(empty/invalid)");
 
         // Parse Icon2 attach config (start with defaults from slot config).
         uint32_t attachA_l = cfg.defAttach1, attachA_r = cfg.defAttach1;
@@ -2642,29 +2094,6 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
     void EquipExtension::OnM2PerFrameUpdate(const ev::M2PerFrameUpdateArgs& a)
     {
         void* renderCtx = a.renderCtx;
-
-        // Weapon owner28 retry sweep: OnWeaponVisualChange can fire before the character's scene
-        // node has an initialised owner back-pointer (owner28 == null), same timing window
-        // RebuildAllModels already defers around for armor via this same PerFrame tick. Runs
-        // independent of g_attached below -- must not be skipped by g_attached's own early-return.
-        if (!g_weaponAttached.empty())
-        {
-            for (auto& [subObj, entries] : g_weaponAttached)
-            {
-                for (auto& e : entries)
-                {
-                    if (e.itemEntry == 0 || e.owner28) continue; // empty slot, or already resolved
-                    void* owner28 = GuardedReadPtr(reinterpret_cast<uint8_t*>(subObj) + m2::kOffSceneNodeOwner);
-                    if (owner28)
-                    {
-                        e.owner28 = owner28;
-                        EquipLog("  weapon owner28 resolved (deferred): slot=%u itemEntry=%u subObj=0x%p owner28=0x%p",
-                                 e.slot, e.itemEntry, subObj, owner28);
-                    }
-                }
-            }
-        }
-
         if (g_attached.empty()) return;
 
         // Purge dead CMOs: cmo->sceneNode is zeroed when WoW frees the character model object.
@@ -2672,12 +2101,7 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
         for (auto it = g_attached.begin(); it != g_attached.end(); )
         {
             void* sub = GuardedReadPtr(reinterpret_cast<uint8_t*>(it->first) + m2::kOffCmoSceneNode);
-            if (!sub)
-            {
-                void* deadCmo = it->first;
-                VPathEvictCmo(deadCmo);
-                it = g_attached.erase(it);
-            }
+            if (!sub) { VPathEvictCmo(it->first); it = g_attached.erase(it); }
             else      ++it;
         }
         if (g_attached.empty()) return;
@@ -2707,7 +2131,7 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
             {
                 for (auto& entry : entries)
                 {
-                    if (!IsCollectionEntry(entry)) continue;
+                    if (entry.geoFilter.count == 0) continue;
                     if (!entry.renderCtx || entry.boneRemap.count == 0) continue;
                     auto* collBuf = reinterpret_cast<uint8_t*>(
                         GuardedReadPtr(reinterpret_cast<uint8_t*>(entry.renderCtx) + m2::kOffInstBonePalette));
@@ -2723,20 +2147,11 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
                         entry.charSweepApplied = true;
                     }
                     const BoneRemap& remap = entry.boneRemap;
-                    const uint32_t collBoneCount = RenderCtxBoneCountGuarded(entry.renderCtx);
-                    const uint32_t charBoneCount = RenderCtxBoneCountGuarded(renderCtx);
-                    if (!CopyRemappedBonesGuarded(collBuf, collBoneCount, charBuf, charBoneCount,
-                                                  remap, entry.renderCtx, renderCtx))
+                    if (!CopyRemappedBonesGuarded(collBuf, charBuf, remap))
                     {
                         EquipLog("  CharSweep(bone): guarded copy failed rctx=0x%p count=%u",
                                  entry.renderCtx, (uint32_t)remap.count);
-                        void* failedCtx = entry.renderCtx;
-                        for (auto& sibling : entries)
-                        {
-                            if (sibling.renderCtx != failedCtx) continue;
-                            sibling.renderCtx = nullptr;
-                            sibling.boneRemap = {};
-                        }
+                        entry.renderCtx = nullptr;
                     }
                 }
             }
@@ -2802,10 +2217,13 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
                     return;
                 }
 
+                ProbeRaidWarriorTextureAnimation(entry, renderCtx);
+
                 // Bone matrix copy via 3-pass remap table.
                 // charCtx is the character's render_ctx (= cmo->sceneNode = the outer frame call).
                 // The collection M2's bone buffer is overwritten with corresponding char matrices.
-                if (!IsCollectionEntry(entry)) return;
+                if (entry.geoFilter.count == 0) return;
+                if (entry.boneRemap.count == 0) return;
                 void* charCtx = GuardedReadPtr(reinterpret_cast<uint8_t*>(cmo) + m2::kOffCmoSceneNode);
                 if (charCtx && charCtx != renderCtx)
                 {
@@ -2859,12 +2277,6 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
                         }
                     }
 
-                    if (remap.count == 0)
-                    {
-                        entry.perFrameLogged = true;
-                        return;
-                    }
-
                     auto* charBuf = reinterpret_cast<uint8_t*>(
                         GuardedReadPtr(reinterpret_cast<uint8_t*>(charCtx) + m2::kOffInstBonePalette));
                     auto* collBuf = reinterpret_cast<uint8_t*>(
@@ -2893,19 +2305,11 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
 
                     if (charBuf && collBuf)
                     {
-                        const uint32_t collBoneCount = RenderCtxBoneCountGuarded(renderCtx);
-                        const uint32_t charBoneCount = RenderCtxBoneCountGuarded(charCtx);
-                        if (!CopyRemappedBonesGuarded(collBuf, collBoneCount, charBuf, charBoneCount,
-                                                      remap, renderCtx, charCtx))
+                        if (!CopyRemappedBonesGuarded(collBuf, charBuf, remap))
                         {
                             EquipLog("  PerFrame(copy): guarded copy failed rctx=0x%p count=%u",
                                      renderCtx, (uint32_t)remap.count);
-                            for (auto& sibling : entries)
-                            {
-                                if (sibling.renderCtx != renderCtx) continue;
-                                sibling.renderCtx = nullptr;
-                                sibling.boneRemap = {};
-                            }
+                            entry.renderCtx = nullptr;
                         }
                     }
                 }
@@ -2927,7 +2331,7 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
         {
             for (auto& entry : entries)
             {
-                if (!entry.renderCtx || !IsCollectionEntry(entry)) continue;
+                if (!entry.renderCtx || entry.geoFilter.count == 0) continue;
                 void* entryModel = GuardedReadPtr(
                     reinterpret_cast<uint8_t*>(entry.renderCtx) + m2::kOffInstModel);
                 if (entryModel != model) continue;
@@ -2945,17 +2349,14 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
                     }
                 }
 
-                if (merged.count > 0)
-                {
-                    auto* skin = gm2::Skin(model);
-                    EquipLog("  OnM2SkinFinalize(primary): model=0x%p skin=0x%p merged.count=%u ids=[%u %u %u %u]",
-                             model, static_cast<void*>(skin), merged.count,
-                             merged.count > 0 ? merged.ids[0] : 0,
-                             merged.count > 1 ? merged.ids[1] : 0,
-                             merged.count > 2 ? merged.ids[2] : 0,
-                             merged.count > 3 ? merged.ids[3] : 0);
-                    if (skin) ApplyRawTriFilter(skin, merged);
-                }
+                auto* skin = gm2::Skin(model);
+                EquipLog("  OnM2SkinFinalize(primary): model=0x%p skin=0x%p merged.count=%u ids=[%u %u %u %u]",
+                         model, static_cast<void*>(skin), merged.count,
+                         merged.count > 0 ? merged.ids[0] : 0,
+                         merged.count > 1 ? merged.ids[1] : 0,
+                         merged.count > 2 ? merged.ids[2] : 0,
+                         merged.count > 3 ? merged.ids[3] : 0);
+                if (skin) ApplyRawTriFilter(skin, merged);
 
                 // Bone remap: apply immediately on async load completion.
                 // OnM2SkinFinalize is the earliest moment entry.renderCtx is valid and the
@@ -2986,20 +2387,11 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
                              (charBuf && collBuf) ? "APPLIED" : "DEFERRED-to-PerFrame");
                     if (charBuf && collBuf)
                         {
-                            const uint32_t collBoneCount = RenderCtxBoneCountGuarded(entry.renderCtx);
-                            const uint32_t charBoneCount = RenderCtxBoneCountGuarded(charCtx);
-                            if (!CopyRemappedBonesGuarded(collBuf, collBoneCount, charBuf, charBoneCount,
-                                                          remap, entry.renderCtx, charCtx))
+                            if (!CopyRemappedBonesGuarded(collBuf, charBuf, remap))
                             {
                                 EquipLog("  OnM2SkinFinalize(copy): guarded copy failed rctx=0x%p count=%u",
                                          entry.renderCtx, (uint32_t)remap.count);
-                                void* failedCtx = entry.renderCtx;
-                                for (auto& sibling : entries)
-                                {
-                                    if (sibling.renderCtx != failedCtx) continue;
-                                    sibling.renderCtx = nullptr;
-                                    sibling.boneRemap = {};
-                                }
+                                entry.renderCtx = nullptr;
                             }
                         }
                     }
@@ -3080,98 +2472,80 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
     }
 
     // ─── OnBuildBonePalette ───────────────────────────────────────────────────────
-    // Re-apply the character remap after the engine's native palette build. ModelFrame clones do not fire
-    // equip-slot events, but preserve the shared collection/character model pair, so handle those too.
+    // Fires POST-engine on every kBuildBonePalette call (one per M2 instance per frame).
+    // Only acts on collection models (initFlags & 0x40000): the engine does not drive their
+    // bone palette via parent transforms, so the outer scene-traversal at 0x821B4E fills them
+    // with T-pose, overwriting any CharSweep copy from the character's PerFrameUpdate.
+    // Re-applying here guarantees the copy is the last write before GPU upload.
     void EquipExtension::OnBuildBonePalette(const ev::BuildBonePaletteArgs& a)
     {
-        if (g_attached.empty() || !a.renderCtx) return;
+        if (g_attached.empty()) return;
         void* renderCtx = a.renderCtx;
-        void* childModel = GuardedReadPtr(reinterpret_cast<uint8_t*>(renderCtx) + m2::kOffInstModel);
-        AttachEntry* cloneCandidate = nullptr;
-        void* clonePoseSource = nullptr;
+
+        // Fast reject: only collection models need manual bone driving.
+        uint32_t initF = GuardedReadU32(
+            reinterpret_cast<uint8_t*>(renderCtx) + m2::kOffInstInitFlags);
+        if (!(initF & 0x40000)) return;
 
         for (auto& [cmo, entries] : g_attached)
         {
-            void* charRctx = GuardedReadPtr(reinterpret_cast<uint8_t*>(cmo) + m2::kOffCmoSceneNode);
             for (auto& entry : entries)
             {
-                if (!IsCollectionEntry(entry)) continue;
-                if (entry.renderCtx != renderCtx)
-                {
-                    if (!cloneCandidate && childModel && BoneRemapHasMatch(entry.boneRemap) &&
-                        entry.boneRemap.collectionModel == childModel)
-                    {
-                        void* source = FindAncestorWithModelGuarded(renderCtx, entry.boneRemap.characterModel);
-                        if (source) { cloneCandidate = &entry; clonePoseSource = source; }
-                    }
-                    continue;
-                }
-
-                void* poseSource = FindAncestorWithModelGuarded(renderCtx, entry.boneRemap.characterModel);
-                if (!poseSource) poseSource = NativeParentGuarded(renderCtx);
-                if (!poseSource) poseSource = charRctx;
-                if (!poseSource || poseSource == renderCtx) return;
-
-                if (!BoneRemapMatchesContextsGuarded(entry.boneRemap, renderCtx, poseSource))
-                {
-                    BoneRemap rebuilt = BuildBoneRemapGuarded(renderCtx, poseSource);
-                    if (!BoneRemapHasMatch(rebuilt)) return;
-                    for (auto& sibling : entries)
-                        if (sibling.renderCtx == renderCtx) sibling.boneRemap = rebuilt;
-                }
-
+                if (entry.renderCtx != renderCtx) continue;
+                if (entry.geoFilter.count == 0) continue;
+                if (entry.boneRemap.count == 0) continue;
+                void* charRctx = GuardedReadPtr(
+                    reinterpret_cast<uint8_t*>(cmo) + m2::kOffCmoSceneNode);
+                if (!charRctx) continue;
+                auto* charBuf = reinterpret_cast<uint8_t*>(
+                    GuardedReadPtr(reinterpret_cast<uint8_t*>(charRctx) + m2::kOffInstBonePalette));
+                if (!charBuf) continue;
+                auto* collBuf = reinterpret_cast<uint8_t*>(
+                    GuardedReadPtr(reinterpret_cast<uint8_t*>(renderCtx) + m2::kOffInstBonePalette));
+                if (!collBuf) continue;
                 const BoneRemap& remap = entry.boneRemap;
-                auto* charBuf = reinterpret_cast<uint8_t*>(GuardedReadPtr(
-                    reinterpret_cast<uint8_t*>(poseSource) + m2::kOffInstBonePalette));
-                auto* collBuf = reinterpret_cast<uint8_t*>(GuardedReadPtr(
-                    reinterpret_cast<uint8_t*>(renderCtx) + m2::kOffInstBonePalette));
-                if (!charBuf || !collBuf) return;
-                if (!CopyRemappedBonesGuarded(collBuf, RenderCtxBoneCountGuarded(renderCtx),
-                                              charBuf, RenderCtxBoneCountGuarded(poseSource),
-                                              remap, renderCtx, poseSource))
+
+                if (!entry.bbpLogDone)
                 {
-                    const bool stale = GuardedReadPtr(reinterpret_cast<uint8_t*>(renderCtx) +
-                                                      m2::kOffInstModel) != remap.collectionModel;
-                    for (auto& sibling : entries)
-                    {
-                        if (sibling.renderCtx != renderCtx) continue;
-                        sibling.boneRemap = {};
-                        if (stale) sibling.renderCtx = nullptr;
-                    }
+                    uint32_t xff = 0;
+                    for (uint32_t bi = 0; bi < remap.count; ++bi)
+                        if (remap.collToChar[bi] == 0xFF) ++xff;
+                    float m00 = *reinterpret_cast<const float*>(charBuf); // [0,0] of char bone 0
+                    EquipLog("  OnBBP[first] collRctx=0x%p initF=0x%X count=%u xff=%u"
+                             " map0-7=[%u %u %u %u %u %u %u %u] charBuf[0][0]=%.4f",
+                             renderCtx, initF, (uint32_t)remap.count, xff,
+                             remap.count>0 ? (uint32_t)remap.collToChar[0] : 255u,
+                             remap.count>1 ? (uint32_t)remap.collToChar[1] : 255u,
+                             remap.count>2 ? (uint32_t)remap.collToChar[2] : 255u,
+                             remap.count>3 ? (uint32_t)remap.collToChar[3] : 255u,
+                             remap.count>4 ? (uint32_t)remap.collToChar[4] : 255u,
+                             remap.count>5 ? (uint32_t)remap.collToChar[5] : 255u,
+                             remap.count>6 ? (uint32_t)remap.collToChar[6] : 255u,
+                             remap.count>7 ? (uint32_t)remap.collToChar[7] : 255u,
+                             m00);
+                    entry.bbpLogDone = true;
                 }
-                entry.bbpLogDone = true;
-                return;
+
+                if (!CopyRemappedBonesGuarded(collBuf, charBuf, remap))
+                {
+                    EquipLog("  OnBBP(copy): guarded copy failed rctx=0x%p count=%u",
+                             renderCtx, (uint32_t)remap.count);
+                    entry.renderCtx = nullptr;
+                }
+                return; // renderCtx is unique per (keyBuf,attachId,texBuf) group; one copy suffices
             }
         }
-
-        if (!cloneCandidate || !clonePoseSource) return;
-        const BoneRemap& remap = cloneCandidate->boneRemap;
-        auto* charBuf = reinterpret_cast<uint8_t*>(GuardedReadPtr(
-            reinterpret_cast<uint8_t*>(clonePoseSource) + m2::kOffInstBonePalette));
-        auto* collBuf = reinterpret_cast<uint8_t*>(GuardedReadPtr(
-            reinterpret_cast<uint8_t*>(renderCtx) + m2::kOffInstBonePalette));
-        if (!charBuf || !collBuf) return;
-        if (CopyRemappedBonesGuarded(collBuf, RenderCtxBoneCountGuarded(renderCtx),
-                                    charBuf, RenderCtxBoneCountGuarded(clonePoseSource),
-                                    remap, renderCtx, clonePoseSource))
-            cloneCandidate->cloneBbpLogDone = true;
     }
 
     // ─── Constructor ──────────────────────────────────────────────────────────────
 
     EquipExtension::EquipExtension()
     {
-        if (GetFileAttributesA("WarcraftXL_equip-extension.disable") != INVALID_FILE_ATTRIBUTES)
-        {
-            WLOG_WARN("equip-extension: disabled by client flag");
-            return;
-        }
         on<&EquipExtension::OnItemSlotChange>(ev::Event::OnItemSlotChange);
         on<&EquipExtension::OnItemSlotClear>(ev::Event::OnItemSlotClear);
         on<&EquipExtension::OnM2SkinFinalize>(ev::Event::OnM2SkinFinalize);
         on<&EquipExtension::OnM2PerFrameUpdate>(ev::Event::OnM2PerFrameUpdate);
         on<&EquipExtension::OnBuildBonePalette>(ev::Event::OnBuildBonePalette);
-        on<&EquipExtension::OnWeaponVisualChange>(ev::Event::OnWeaponVisualChange);
     }
 
     // Self-registration: file-scope instance binds handlers at DLL load via EventScript ctor.
