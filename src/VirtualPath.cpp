@@ -274,12 +274,6 @@ namespace wxl::scripts::equipextension
             bytes[off + 3] = static_cast<uint8_t>(value >> 24);
         }
 
-        static void WriteLeU16(std::vector<uint8_t>& bytes, size_t off, uint16_t value) noexcept
-        {
-            bytes[off + 0] = static_cast<uint8_t>(value);
-            bytes[off + 1] = static_cast<uint8_t>(value >> 8);
-        }
-
         static void Align4(std::vector<uint8_t>& bytes)
         {
             while (bytes.size() & 3u) bytes.push_back(0);
@@ -407,96 +401,6 @@ namespace wxl::scripts::equipextension
             return false;
         }
 
-        static bool ReadTextureCombos(const std::vector<uint8_t>& modelBytes,
-                                      std::vector<uint16_t>& out) noexcept
-        {
-            namespace fmt = wxl::structure::m2;
-            if (modelBytes.size() < sizeof(fmt::M2Header)) return false;
-            if (ReadU32(modelBytes, 0x00) != fmt::kMagicMD20) return false;
-
-            const uint32_t comboCount = ReadU32(modelBytes, 0x80);
-            const uint32_t comboOfs = ReadU32(modelBytes, 0x84);
-            if (comboCount == 0) return false;
-            if (comboOfs > modelBytes.size()) return false;
-            if (comboCount > (modelBytes.size() - comboOfs) / sizeof(uint16_t)) return false;
-
-            out.resize(comboCount);
-            for (uint32_t i = 0; i < comboCount; ++i)
-                out[i] = ReadU16(modelBytes, comboOfs + i * sizeof(uint16_t));
-            return true;
-        }
-
-        static bool WriteTextureCombos(std::vector<uint8_t>& modelBytes,
-                                       const std::vector<uint16_t>& combos) noexcept
-        {
-            if (combos.empty() || combos.size() > 0xffffffffu) return false;
-            Align4(modelBytes);
-            const uint32_t ofs = static_cast<uint32_t>(modelBytes.size());
-            const size_t bytes = combos.size() * sizeof(uint16_t);
-            modelBytes.resize(modelBytes.size() + bytes);
-            for (size_t i = 0; i < combos.size(); ++i)
-                WriteLeU16(modelBytes, ofs + i * sizeof(uint16_t), combos[i]);
-            WriteU32(modelBytes, 0x80, static_cast<uint32_t>(combos.size()));
-            WriteU32(modelBytes, 0x84, ofs);
-            return true;
-        }
-
-        static uint32_t TextureFlags(const std::vector<uint8_t>& modelBytes,
-                                     uint32_t textureIndex) noexcept
-        {
-            namespace fmt = wxl::structure::m2;
-            if (modelBytes.size() < sizeof(fmt::M2Header)) return 0;
-            if (ReadU32(modelBytes, 0x00) != fmt::kMagicMD20) return 0;
-
-            const uint32_t texCount = ReadU32(modelBytes, 0x50);
-            const uint32_t texOfs = ReadU32(modelBytes, 0x54);
-            constexpr uint32_t kTexStride = sizeof(fmt::M2Texture);
-            if (textureIndex >= texCount || texOfs > modelBytes.size()) return 0;
-            if (texCount > (modelBytes.size() - texOfs) / kTexStride) return 0;
-            return ReadU32(modelBytes, texOfs + textureIndex * kTexStride + 0x04);
-        }
-
-        static uint32_t AppendHardcodedTexture(std::vector<uint8_t>& modelBytes,
-                                               const char* path,
-                                               size_t pathLen,
-                                               uint32_t flags) noexcept
-        {
-            namespace fmt = wxl::structure::m2;
-            if (!path || pathLen == 0 || modelBytes.size() < sizeof(fmt::M2Header)) return 0xffffffffu;
-            if (ReadU32(modelBytes, 0x00) != fmt::kMagicMD20) return 0xffffffffu;
-
-            const uint32_t texCount = ReadU32(modelBytes, 0x50);
-            const uint32_t texOfs = ReadU32(modelBytes, 0x54);
-            constexpr uint32_t kTexStride = sizeof(fmt::M2Texture);
-            if (texOfs > modelBytes.size()) return 0xffffffffu;
-            if (texCount > (modelBytes.size() - texOfs) / kTexStride) return 0xffffffffu;
-            if (texCount >= 0xffffu) return 0xffffffffu;
-
-            Align4(modelBytes);
-            const uint32_t pathOfs = static_cast<uint32_t>(modelBytes.size());
-            modelBytes.insert(modelBytes.end(), path, path + pathLen);
-            modelBytes.push_back(0);
-
-            Align4(modelBytes);
-            const uint32_t newTexOfs = static_cast<uint32_t>(modelBytes.size());
-            std::vector<uint8_t> oldTextures(modelBytes.begin() + texOfs,
-                                             modelBytes.begin() + texOfs + texCount * kTexStride);
-            modelBytes.insert(modelBytes.end(), oldTextures.begin(), oldTextures.end());
-            const size_t rec = modelBytes.size();
-            modelBytes.resize(modelBytes.size() + kTexStride);
-            WriteU32(modelBytes, rec + 0x00, fmt::kTexTypeHardcoded);
-            // Preserve the replaced slot's wrap/clamp state. Animated UV overlays commonly
-            // require both wrap bits; clearing them makes the texture clamp for most of its
-            // scroll and visibly snap when the global sequence loops.
-            WriteU32(modelBytes, rec + 0x04, flags);
-            WriteU32(modelBytes, rec + 0x08, static_cast<uint32_t>(pathLen + 1));
-            WriteU32(modelBytes, rec + 0x0C, pathOfs);
-
-            WriteU32(modelBytes, 0x50, texCount + 1);
-            WriteU32(modelBytes, 0x54, newTexOfs);
-            return texCount;
-        }
-
         static bool BatchMatchesPatch(const MaterialPatch& patch,
                                       const std::vector<uint8_t>& skinBytes,
                                       uint32_t batchIndex,
@@ -577,14 +481,9 @@ namespace wxl::scripts::equipextension
 
             std::vector<uint8_t> hiddenBatches(batchCount, 0);
             uint32_t markedHidden = 0;
-            bool hasTexturePatches = false;
             for (uint32_t pi = 0; pi < patchCount; ++pi)
             {
-                if (!patches[pi].hide)
-                {
-                    hasTexturePatches = true;
-                    continue;
-                }
+                if (!patches[pi].hide) continue;
                 for (uint32_t bi = 0; bi < batchCount; ++bi)
                 {
                     const size_t b = batchOfs + static_cast<size_t>(bi) * sizeof(wxl::structure::m2::M2Batch);
@@ -601,86 +500,80 @@ namespace wxl::scripts::equipextension
                 }
             }
 
-            std::vector<uint16_t> combos;
-            if (hasTexturePatches && !ReadTextureCombos(modelBytes, combos))
-            {
-                VPathLog("  VPathPopulate: material texture patch skipped, no textureCombos spec='%s'",
-                         materialPatchSpec);
-                hasTexturePatches = false;
-            }
-
-            uint32_t patchedBatches = 0;
-            uint32_t appendedTextures = 0;
-            const size_t originalComboCount = combos.size();
-            constexpr uint32_t kBatchStride = sizeof(wxl::structure::m2::M2Batch);
+            // Texture value patching is keyed purely on TextureType now: for each non-hide patch,
+            // every texture record on the model already declaring that type gets promoted to
+            // HARDCODED and repointed at the patch's path, in place. This mirrors what the client
+            // itself does with a model's native WEAPON_BLADE/OBJECT_SKIN records -- multiple
+            // records of the same declared type already resolve to a single .blp regardless of
+            // how many exist, so writing one path into all of them changes nothing structurally.
+            // Layer/BatchIndexes/SkinSectionIDs are no longer consulted for texture value
+            // selection (they still gate hide/edgefade above); a patch with no TextureType has no
+            // way to pick a texture record any more and is skipped. Two patches that target the
+            // same TextureType on one model: the first to run claims every record of that type
+            // (converting them to HARDCODED), so the second finds nothing left to match and is
+            // skipped -- deliberate, not a bug, for models that legitimately need two distinct
+            // simultaneous textures of one declared type, that case is not representable here.
+            uint32_t patchedRecords = 0;
             for (uint32_t pi = 0; pi < patchCount; ++pi)
             {
-                if (!hasTexturePatches) break;
                 if (patches[pi].hide) continue;
-
-                uint32_t replacementFlags = 0;
-                bool hasTarget = false;
-                for (uint32_t bi = 0; bi < batchCount; ++bi)
+                if (patches[pi].textureType == 0xffffffffu)
                 {
-                    const size_t b = batchOfs + static_cast<size_t>(bi) * kBatchStride;
-                    if (bi < hiddenBatches.size() && hiddenBatches[bi]) continue;
-                    if (!BatchMatchesPatch(patches[pi], skinBytes, bi, b, submeshCount, submeshOfs))
-                        continue;
-
-                    const uint16_t textureCount = ReadU16(skinBytes, b + 0x0E);
-                    const uint16_t comboIndex = ReadU16(skinBytes, b + 0x10);
-                    if (textureCount == 0 || patches[pi].layer >= textureCount) continue;
-                    if (static_cast<uint32_t>(comboIndex) + textureCount > combos.size()) continue;
-                    replacementFlags =
-                        TextureFlags(modelBytes, combos[comboIndex + patches[pi].layer]);
-                    hasTarget = true;
-                    break;
+                    VPathLog("  VPathPopulate: material patch has no TextureType, skipped "
+                             "(texture-type-keyed patching requires it) spec='%s'", materialPatchSpec);
+                    continue;
                 }
-                if (!hasTarget) continue;
+                if (patches[pi].pathLen == 0) continue;
 
-                const uint32_t newTexIndex = AppendHardcodedTexture(
-                    modelBytes, patches[pi].path, patches[pi].pathLen, replacementFlags);
-                if (newTexIndex == 0xffffffffu) continue;
-                ++appendedTextures;
+                namespace fmt = wxl::structure::m2;
+                if (modelBytes.size() < sizeof(fmt::M2Header)) continue;
+                if (ReadU32(modelBytes, 0x00) != fmt::kMagicMD20) continue;
+                uint32_t texCount = ReadU32(modelBytes, 0x50);
+                uint32_t texOfs = ReadU32(modelBytes, 0x54);
+                constexpr uint32_t kTexStride = sizeof(fmt::M2Texture);
+                if (texOfs > modelBytes.size()) continue;
+                if (texCount > (modelBytes.size() - texOfs) / kTexStride) continue;
 
-                for (uint32_t bi = 0; bi < batchCount; ++bi)
+                uint32_t matches = 0;
+                for (uint32_t i = 0; i < texCount; ++i)
                 {
-                    const size_t b = batchOfs + static_cast<size_t>(bi) * kBatchStride;
-                    if (bi < hiddenBatches.size() && hiddenBatches[bi]) continue;
-                    if (!BatchMatchesPatch(patches[pi], skinBytes, bi, b, submeshCount, submeshOfs))
-                        continue;
-
-                    const uint16_t textureCount = ReadU16(skinBytes, b + 0x0E);
-                    const uint16_t comboIndex = ReadU16(skinBytes, b + 0x10);
-                    if (textureCount == 0 || patches[pi].layer >= textureCount) continue;
-                    if (static_cast<uint32_t>(comboIndex) + textureCount > combos.size()) continue;
-                    if (combos.size() + textureCount > 0xffffu) continue;
-
-                    const uint16_t donorTextureIndex =
-                        combos[comboIndex + patches[pi].layer];
-                    const uint16_t newComboIndex = static_cast<uint16_t>(combos.size());
-                    for (uint32_t ti = 0; ti < textureCount; ++ti)
-                    {
-                        const uint16_t sourceTextureIndex = combos[comboIndex + ti];
-                        // A material resource can be sampled more than once by the same batch. Retail
-                        // animated layers commonly use T1_T1 (for example shader 0x4011), so both combo
-                        // entries refer to the one type-3 texture resource. Patching only the ordinal
-                        // layer turns that into base+effect and incorrectly modulates the effect through
-                        // the character's base skin. Replace every sample of the selected resource while
-                        // leaving other texture records (including the separate solid-base batches) alone.
-                        combos.push_back(sourceTextureIndex == donorTextureIndex
-                                             ? static_cast<uint16_t>(newTexIndex)
-                                             : sourceTextureIndex);
-                    }
-                    WriteLeU16(skinBytes, b + 0x10, newComboIndex);
-                    ++patchedBatches;
+                    const size_t rec = static_cast<size_t>(texOfs) + static_cast<size_t>(i) * kTexStride;
+                    if (ReadU32(modelBytes, rec + 0x00) == patches[pi].textureType) ++matches;
                 }
+                if (matches == 0)
+                {
+                    VPathLog("  VPathPopulate: material patch textureType=%u has no matching "
+                             "texture record on this model, skipped spec='%s'",
+                             patches[pi].textureType, materialPatchSpec);
+                    continue;
+                }
+
+                Align4(modelBytes);
+                const uint32_t pathOfs = static_cast<uint32_t>(modelBytes.size());
+                modelBytes.insert(modelBytes.end(), patches[pi].path, patches[pi].path + patches[pi].pathLen);
+                modelBytes.push_back(0);
+
+                // The insert above only appends bytes past the texture table -- texOfs/texCount
+                // are unaffected -- but re-read for clarity since modelBytes may have reallocated.
+                texOfs = ReadU32(modelBytes, 0x54);
+                texCount = ReadU32(modelBytes, 0x50);
+                for (uint32_t i = 0; i < texCount; ++i)
+                {
+                    const size_t rec = static_cast<size_t>(texOfs) + static_cast<size_t>(i) * kTexStride;
+                    if (ReadU32(modelBytes, rec + 0x00) != patches[pi].textureType) continue;
+                    WriteU32(modelBytes, rec + 0x00, fmt::kTexTypeHardcoded);
+                    WriteU32(modelBytes, rec + 0x08, static_cast<uint32_t>(patches[pi].pathLen + 1));
+                    WriteU32(modelBytes, rec + 0x0C, pathOfs);
+                }
+                patchedRecords += matches;
+                VPathLog("  VPathPopulate: material patch textureType=%u -> HARDCODED records=%u "
+                         "path='%.*s'", patches[pi].textureType, matches,
+                         static_cast<int>(patches[pi].pathLen), patches[pi].path);
             }
-
-            if (combos.size() != originalComboCount && WriteTextureCombos(modelBytes, combos))
+            if (patchedRecords)
             {
-                VPathLog("  VPathPopulate: material patch textures=%u batches=%u combos=%zu spec='%s'",
-                         appendedTextures, patchedBatches, combos.size(), materialPatchSpec);
+                VPathLog("  VPathPopulate: material patch total records=%u spec='%s'",
+                         patchedRecords, materialPatchSpec);
             }
 
             const uint32_t removed = RemoveHiddenBatches(skinBytes, hiddenBatches, batchCount, batchOfs);
@@ -699,30 +592,71 @@ namespace wxl::scripts::equipextension
             if (modelBytes.size() < sizeof(fmt::M2Header)) return;
             if (ReadU32(modelBytes, 0x00) != fmt::kMagicMD20) return;
 
-            const uint32_t texCount = ReadU32(modelBytes, 0x50);
-            const uint32_t texOfs   = ReadU32(modelBytes, 0x54);
+            uint32_t texCount = ReadU32(modelBytes, 0x50);
+            uint32_t texOfs   = ReadU32(modelBytes, 0x54);
             constexpr uint32_t kTexStride = sizeof(fmt::M2Texture);
             if (texOfs > modelBytes.size()) return;
             if (texCount > (modelBytes.size() - texOfs) / kTexStride) return;
 
             const bool hasTexPath = texPath && *texPath;
+
+            // First pass only classifies -- no mutation yet, and critically, no record here is
+            // ever picked up by matching on "is this HARDCODED", only on "is this WEAPON_BLADE /
+            // OBJECT_SKIN right now". A texture record that arrived already HARDCODED (almost
+            // always a particle emitter's own baked-in texture, authored directly into the base
+            // .m2 and never meant to be replaceable) is never a candidate, so it can't be
+            // clobbered by this function no matter what texPath is -- unlike the previous
+            // two-function split, where a second, separate "any HARDCODED record" rescan had no
+            // way to tell "just promoted this call" apart from "was always hardcoded".
             uint32_t patchedWeaponBlade = 0;
             uint32_t patchedObjectSkin = 0;
+            uint32_t promoted[128];
+            uint32_t promotedCount = 0;
             for (uint32_t i = 0; i < texCount; ++i)
             {
                 const size_t rec = static_cast<size_t>(texOfs) + static_cast<size_t>(i) * kTexStride;
                 const uint32_t texType = ReadU32(modelBytes, rec + 0x00);
                 if (texType == fmt::kTexTypeWeaponBlade)
                 {
-                    WriteU32(modelBytes, rec + 0x00, hasTexPath ? fmt::kTexTypeHardcoded : fmt::kTexTypeObjectSkin);
+                    if (hasTexPath)
+                    {
+                        if (promotedCount < 128) promoted[promotedCount++] = i;
+                    }
+                    else
+                    {
+                        WriteU32(modelBytes, rec + 0x00, fmt::kTexTypeObjectSkin);
+                    }
                     ++patchedWeaponBlade;
                     continue;
                 }
 
                 if (hasTexPath && texType == fmt::kTexTypeObjectSkin)
                 {
-                    WriteU32(modelBytes, rec + 0x00, fmt::kTexTypeHardcoded);
+                    if (promotedCount < 128) promoted[promotedCount++] = i;
                     ++patchedObjectSkin;
+                }
+            }
+
+            if (hasTexPath && promotedCount > 0)
+            {
+                const size_t texLen = std::strlen(texPath);
+                if (modelBytes.size() + texLen + 1 <= 0xffffffffu)
+                {
+                    const uint32_t pathOfs = static_cast<uint32_t>(modelBytes.size());
+                    modelBytes.insert(modelBytes.end(), texPath, texPath + texLen);
+                    modelBytes.push_back(0);
+
+                    // Append-only insert; texOfs/texCount are unaffected but re-read since
+                    // modelBytes may have reallocated.
+                    texOfs = ReadU32(modelBytes, 0x54);
+                    for (uint32_t k = 0; k < promotedCount; ++k)
+                    {
+                        const size_t rec = static_cast<size_t>(texOfs) +
+                                           static_cast<size_t>(promoted[k]) * kTexStride;
+                        WriteU32(modelBytes, rec + 0x00, fmt::kTexTypeHardcoded);
+                        WriteU32(modelBytes, rec + 0x08, static_cast<uint32_t>(texLen + 1));
+                        WriteU32(modelBytes, rec + 0x0C, pathOfs);
+                    }
                 }
             }
 
@@ -735,46 +669,6 @@ namespace wxl::scripts::equipextension
                     VPathLog("  VPathPopulate: patched WEAPON_BLADE texture types=%u -> OBJECT_SKIN",
                              patchedWeaponBlade);
             }
-        }
-
-        static void PatchHardcodedModelTextures(std::vector<uint8_t>& modelBytes,
-                                                const char* texPath) noexcept
-        {
-            namespace fmt = wxl::structure::m2;
-            if (!texPath || !*texPath || modelBytes.size() < sizeof(fmt::M2Header)) return;
-            if (ReadU32(modelBytes, 0x00) != fmt::kMagicMD20) return;
-
-            const uint32_t texCount = ReadU32(modelBytes, 0x50);
-            const uint32_t texOfs   = ReadU32(modelBytes, 0x54);
-            constexpr uint32_t kTexStride = sizeof(fmt::M2Texture);
-            if (texOfs > modelBytes.size()) return;
-            if (texCount > (modelBytes.size() - texOfs) / kTexStride) return;
-
-            uint32_t patchable = 0;
-            for (uint32_t i = 0; i < texCount; ++i)
-            {
-                const size_t rec = static_cast<size_t>(texOfs) + static_cast<size_t>(i) * kTexStride;
-                if (ReadU32(modelBytes, rec + 0x00) != fmt::kTexTypeHardcoded) continue;
-                ++patchable;
-            }
-            if (!patchable) return;
-
-            const size_t texLen = std::strlen(texPath);
-            if (modelBytes.size() + texLen + 1 > 0xffffffffu) return;
-
-            const uint32_t pathOfs = static_cast<uint32_t>(modelBytes.size());
-            modelBytes.insert(modelBytes.end(), texPath, texPath + texLen);
-            modelBytes.push_back(0);
-
-            for (uint32_t i = 0; i < texCount; ++i)
-            {
-                const size_t rec = static_cast<size_t>(texOfs) + static_cast<size_t>(i) * kTexStride;
-                if (ReadU32(modelBytes, rec + 0x00) != fmt::kTexTypeHardcoded) continue;
-                WriteU32(modelBytes, rec + 0x08, static_cast<uint32_t>(texLen + 1));
-                WriteU32(modelBytes, rec + 0x0C, pathOfs);
-            }
-
-            VPathLog("  VPathPopulate: patched hardcoded textures=%u tex='%s'", patchable, texPath);
         }
 
         static bool ContainsId(const uint16_t* ids, uint32_t count, uint16_t value) noexcept
@@ -949,7 +843,6 @@ namespace wxl::scripts::equipextension
         }
         VPathLog("  VPathPopulate: mdx '%s' -> %zu bytes", normPath, mdxBytes.size());
         PatchReplaceableTextureTypes(mdxBytes, texPath);
-        PatchHardcodedModelTextures(mdxBytes, texPath);
 
         // Read real 00.skin bytes.
         char rSkin[264];
@@ -1009,16 +902,17 @@ namespace wxl::scripts::equipextension
             return false;
         }
 
-        // Same texture-baking steps VPathPopulate applies for a freshly-attached model: promote
-        // WEAPON_BLADE/OBJECT_SKIN replaceable texture slots to HARDCODED, then write texPath as
-        // the hardcoded string those slots now point at. Both are plain byte patches on mdxBytes
-        // only (no skin/geoset involvement), so they're just as valid to apply globally here as
-        // per-cmo in VPathPopulate -- the model's own texture-unit table doesn't know or care
-        // whether the caller is a per-wearer virtual model or a shared global one.
+        // Same texture-baking step VPathPopulate applies for a freshly-attached model: promote
+        // WEAPON_BLADE/OBJECT_SKIN replaceable texture slots to HARDCODED and write texPath as
+        // the string those slots now point at, in one pass so records that were already
+        // HARDCODED before this call (e.g. a particle emitter's own baked-in texture) are never
+        // touched. Plain byte patch on mdxBytes only (no skin/geoset involvement), so it's just
+        // as valid to apply globally here as per-cmo in VPathPopulate -- the model's own
+        // texture-unit table doesn't know or care whether the caller is a per-wearer virtual
+        // model or a shared global one.
         if (hasTexPath)
         {
             PatchReplaceableTextureTypes(mdxBytes, texPath);
-            PatchHardcodedModelTextures(mdxBytes, texPath);
         }
 
         char rSkin[264];
