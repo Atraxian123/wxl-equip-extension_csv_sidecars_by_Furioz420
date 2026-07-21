@@ -446,9 +446,18 @@ namespace wxl::scripts::equipextension
             uint32_t charLutN = *reinterpret_cast<uint32_t*>(charHdr + m2::kOffHdrBoneIdxLutCount);
             int16_t* charLut  = *reinterpret_cast<int16_t**>(charHdr + m2::kOffHdrBoneIdxLutPtr);
 
-          //  EquipLog("  BuildBoneRemap: collN=%u charN=%u collBase=%p charBase=%p charLut=%p",
-          //           collN, charN, collBase, charBase, charLut);
-          //  if (!collBase || collN == 0 || collN > 256 || charN == 0 || charN > 256) return r;
+            // NOTE: this check was disabled during the 48->256 collToChar resize and never
+            // re-enabled with the corrected bound. Without it, a charN of 0 (character skeleton
+            // not yet populated -- e.g. subObj_initFlags indicating still-loading) doesn't stop
+            // the match passes: the CRC/keyId/LUT loops are bounded by charN so they simply run
+            // zero times, but the parent-chain propagation pass only needs ONE root-level match
+            // to cascade "matched" down through every descendant bone, producing a fully-matched
+            // remap (xff=0) that was never actually validated against live character data. The
+            // independent RenderCtxBoneCountGuarded() re-check later correctly rejects the copy
+            // (real boneCount reads 0), but by then the bogus remap has already been adopted and
+            // propagated to siblings, so the sibling.renderCtx reset just repeats this race every
+            // frame instead of waiting for the character to actually finish loading.
+            if (!collBase || collN == 0 || collN > 256 || charN == 0 || charN > 256) return r;
             r.count = static_cast<uint16_t>(collN);
 
             // Pass 1a: bone name CRC match for remaining unmatched bones
@@ -2728,8 +2737,11 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
                     if (!CopyRemappedBonesGuarded(collBuf, collBoneCount, charBuf, charBoneCount,
                                                   remap, entry.renderCtx, renderCtx))
                     {
-                        EquipLog("  CharSweep(bone): guarded copy failed rctx=0x%p count=%u",
-                                 entry.renderCtx, (uint32_t)remap.count);
+                        EquipLog("  CharSweep(bone): guarded copy failed rctx=0x%p count=%u"
+                                 " dstBC=%u srcBC=%u dstModelMatch=%d srcModelMatch=%d",
+                                 entry.renderCtx, (uint32_t)remap.count, collBoneCount, charBoneCount,
+                                 (int)(GuardedReadPtr(reinterpret_cast<uint8_t*>(entry.renderCtx) + m2::kOffInstModel) == remap.collectionModel),
+                                 (int)(GuardedReadPtr(reinterpret_cast<uint8_t*>(renderCtx) + m2::kOffInstModel) == remap.characterModel));
                         void* failedCtx = entry.renderCtx;
                         for (auto& sibling : entries)
                         {
@@ -2898,8 +2910,11 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
                         if (!CopyRemappedBonesGuarded(collBuf, collBoneCount, charBuf, charBoneCount,
                                                       remap, renderCtx, charCtx))
                         {
-                            EquipLog("  PerFrame(copy): guarded copy failed rctx=0x%p count=%u",
-                                     renderCtx, (uint32_t)remap.count);
+                            EquipLog("  PerFrame(copy): guarded copy failed rctx=0x%p count=%u"
+                                     " dstBC=%u srcBC=%u dstModelMatch=%d srcModelMatch=%d",
+                                     renderCtx, (uint32_t)remap.count, collBoneCount, charBoneCount,
+                                     (int)(GuardedReadPtr(reinterpret_cast<uint8_t*>(renderCtx) + m2::kOffInstModel) == remap.collectionModel),
+                                     (int)(GuardedReadPtr(reinterpret_cast<uint8_t*>(charCtx) + m2::kOffInstModel) == remap.characterModel));
                             for (auto& sibling : entries)
                             {
                                 if (sibling.renderCtx != renderCtx) continue;
@@ -2991,8 +3006,11 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
                             if (!CopyRemappedBonesGuarded(collBuf, collBoneCount, charBuf, charBoneCount,
                                                           remap, entry.renderCtx, charCtx))
                             {
-                                EquipLog("  OnM2SkinFinalize(copy): guarded copy failed rctx=0x%p count=%u",
-                                         entry.renderCtx, (uint32_t)remap.count);
+                                EquipLog("  OnM2SkinFinalize(copy): guarded copy failed rctx=0x%p count=%u"
+                                         " dstBC=%u srcBC=%u dstModelMatch=%d srcModelMatch=%d",
+                                         entry.renderCtx, (uint32_t)remap.count, collBoneCount, charBoneCount,
+                                         (int)(GuardedReadPtr(reinterpret_cast<uint8_t*>(entry.renderCtx) + m2::kOffInstModel) == remap.collectionModel),
+                                         (int)(GuardedReadPtr(reinterpret_cast<uint8_t*>(charCtx) + m2::kOffInstModel) == remap.characterModel));
                                 void* failedCtx = entry.renderCtx;
                                 for (auto& sibling : entries)
                                 {
@@ -3126,12 +3144,20 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
                 auto* collBuf = reinterpret_cast<uint8_t*>(GuardedReadPtr(
                     reinterpret_cast<uint8_t*>(renderCtx) + m2::kOffInstBonePalette));
                 if (!charBuf || !collBuf) return;
-                if (!CopyRemappedBonesGuarded(collBuf, RenderCtxBoneCountGuarded(renderCtx),
-                                              charBuf, RenderCtxBoneCountGuarded(poseSource),
+                const uint32_t bbpDstBoneCount = RenderCtxBoneCountGuarded(renderCtx);
+                const uint32_t bbpSrcBoneCount = RenderCtxBoneCountGuarded(poseSource);
+                if (!CopyRemappedBonesGuarded(collBuf, bbpDstBoneCount,
+                                              charBuf, bbpSrcBoneCount,
                                               remap, renderCtx, poseSource))
                 {
                     const bool stale = GuardedReadPtr(reinterpret_cast<uint8_t*>(renderCtx) +
                                                       m2::kOffInstModel) != remap.collectionModel;
+                    const bool srcStale = GuardedReadPtr(reinterpret_cast<uint8_t*>(poseSource) +
+                                                         m2::kOffInstModel) != remap.characterModel;
+                    EquipLog("  OnBuildBonePalette(copy): guarded copy failed rctx=0x%p poseSource=0x%p count=%u"
+                             " dstBC=%u srcBC=%u dstModelMatch=%d srcModelMatch=%d",
+                             renderCtx, poseSource, (uint32_t)remap.count, bbpDstBoneCount, bbpSrcBoneCount,
+                             (int)!stale, (int)!srcStale);
                     for (auto& sibling : entries)
                     {
                         if (sibling.renderCtx != renderCtx) continue;
