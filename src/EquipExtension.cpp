@@ -1245,6 +1245,11 @@ namespace wxl::scripts::equipextension
             EquipLog("item-display sidecar loaded '%s' rows=%u", path, loaded);
     }
 
+    // Forward decl: full definition sits near OnWeaponVisualChange (needs PatchWeaponModelByDisplayId,
+    // itself defined there), but LoadSidecarModels needs to call it as soon as the sidecar tables are
+    // populated, and LoadSidecarModels is defined earlier in this file.
+    static void PreregisterSidecarWeapons();
+
     static void LoadSidecarModels()
     {
         if (g_sidecarLoaded) return;
@@ -1283,6 +1288,8 @@ namespace wxl::scripts::equipextension
 
         EquipLog("sidecar table ready: displays=%zu materialDisplays=%zu itemEntryDisplays=%zu",
                  g_sidecarModels.size(), g_sidecarMaterials.size(), g_sidecarItemDisplay.size());
+
+        PreregisterSidecarWeapons();
     }
 
     // ─── Path builders ────────────────────────────────────────────────────────────
@@ -2080,6 +2087,178 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
         return LookupItemDisplayIdNative(itemEntry);
     }
 
+    // Resolves displayId -> ItemDisplayInfo -> weapon model/texture patches and registers them via
+    // VPathPopulateGlobal. owner28 is optional: pass a live "real CMO" pointer (from a real equip
+    // event) to resolve forced race/gender weapon variants (Icon2 flag 0x80); pass nullptr for
+    // pre-registration ahead of char-select (see PreregisterSidecarWeapons below), when no character
+    // object exists yet to read ChrRaces/gender off of -- forced race/gender records are skipped in
+    // that case and get patched later, reactively, on the wearer's first real equip instead.
+    static void PatchWeaponModelByDisplayId(uint32_t displayId, uint32_t itemEntryForLog, void* owner28)
+    {
+        LoadSidecarModels(); // no-op after the first call
+
+        alignas(4) uint8_t dispBuf[db2::itemdisplayinfo::kRecordSize] = {};
+        uint32_t ok = Native<db2::itemdisplayinfo::LookupFn>(db2::itemdisplayinfo::kLookup)(
+            reinterpret_cast<void*>(db2::itemdisplayinfo::kStorageObject), nullptr, displayId, dispBuf);
+        if (!ok)
+        {
+            EquipLog("  weapon patch: ItemDisplayInfo lookup FAILED (itemEntry=%u displayId=%u)",
+                     itemEntryForLog, displayId);
+            return;
+        }
+
+        const char* modelName1 = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffModel1);
+        const char* modelName2 = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffModel2);
+        const char* texName1   = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffTex1);
+        const char* texName2   = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffTex2);
+
+        EquipLog("  weapon model resolved: itemEntry=%u displayId=%u model1='%s' model2='%s' tex1='%s' tex2='%s'",
+                 itemEntryForLog, displayId,
+                 modelName1 ? modelName1 : "(null)", modelName2 ? modelName2 : "(null)",
+                 texName1 ? texName1 : "(null)", texName2 ? texName2 : "(null)");
+
+        const char* icon2str = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffIcon2);
+        uint32_t icon2flags = 0;
+        char customFolder[64] = {};
+        if (icon2str && reinterpret_cast<uintptr_t>(icon2str) > 0x10000
+            && *icon2str && (*icon2str == ':' || (*icon2str >= '0' && *icon2str <= '9')))
+        {
+            uint32_t dummyA_l = 0, dummyA_r = 0, dummyB_l = 0, dummyB_r = 0;
+            ParseIcon2(icon2str, &dummyA_l, &dummyA_r, &dummyB_l, &dummyB_r,
+                       &icon2flags, customFolder, sizeof(customFolder));
+        }
+
+        // Weapon models are not race/gender suffixed by default (matches kSlotConfig's Weapon rows,
+        // defUseRace=defUseGender=false); Icon2 flag 0x80 can still force it for an oddball retail
+        // export that does need per-race/gender weapon variants.
+        const uint32_t pathFlags = (icon2flags & kFlagForceModelRaceGender) ? 0u : (0x2u | 0x4u);
+        const bool needsRaceGender = (pathFlags & (0x2u | 0x4u)) != (0x2u | 0x4u);
+
+        // Only resolve ChrRaces (via owner28, the same "real CMO" pointer the armor path calls cmo)
+        // when a forced-race/gender weapon path could actually need it AND a live character is
+        // available -- pre-registration (owner28 == nullptr) can never satisfy this, by design.
+        const char* raceCode  = "";
+        const char* genderStr = "";
+        if (needsRaceGender && owner28)
+        {
+            uint32_t raceId = GuardedReadU32(reinterpret_cast<uint8_t*>(owner28) + m2::kOffCmoRace);
+            uint32_t low    = *reinterpret_cast<uint32_t*>(db2::chrraces::kMinId);
+            uint32_t high   = *reinterpret_cast<uint32_t*>(db2::chrraces::kMaxId);
+            if (raceId >= low && raceId <= high)
+            {
+                uint8_t* idTable = *reinterpret_cast<uint8_t**>(db2::chrraces::kIdTable);
+                void* chrRec = *reinterpret_cast<void**>(idTable + (raceId - low) * sizeof(void*));
+                if (chrRec)
+                    raceCode = *reinterpret_cast<const char**>(
+                        reinterpret_cast<uint8_t*>(chrRec) + db2::chrraces::kOffRecordPrefix);
+            }
+            uint32_t genderIdx = GuardedReadU32(reinterpret_cast<uint8_t*>(owner28) + m2::kOffCmoGender);
+            genderStr = *reinterpret_cast<const char**>(db2::genderstrings::kTable + genderIdx * sizeof(void*));
+            if (!raceCode) raceCode = "";
+            if (!genderStr) genderStr = "";
+        }
+
+        static const SlotConfig& wcfg = kSlotConfig[11]; // folder is "Weapon" for slots 11/12/13 alike
+
+        auto patchWeaponModel = [&](const char* modelName, const char* texName, uint32_t modelColumn)
+        {
+            if (!modelName || !*modelName) return;
+
+            // Defensive ":geosets" strip -- collection-style suffixes aren't meaningful here since
+            // we're patching the existing native model in place, not filtering attached geometry.
+            char stem[264];
+            const char* colon = std::strchr(modelName, ':');
+            size_t len = colon ? static_cast<size_t>(colon - modelName) : std::strlen(modelName);
+            if (len >= sizeof(stem)) len = sizeof(stem) - 1;
+            std::memcpy(stem, modelName, len);
+            stem[len] = '\0';
+            if (!stem[0]) return;
+
+            if (needsRaceGender && (!*raceCode || !*genderStr))
+            {
+                EquipLog("  weapon patch: model=%u '%s' -- forced race/gender path (Icon2 flag 0x80) "
+                         "requested but race/gender could not be resolved (%s), skipping",
+                         modelColumn, stem, owner28 ? "lookup failed" : "no character yet -- "
+                         "will patch reactively on first real equip");
+                return;
+            }
+
+            char modelPath[264];
+            BuildSlotPath(modelPath, stem, raceCode, genderStr, pathFlags, wcfg.folder, false,
+                          customFolder[0] ? customFolder : nullptr);
+
+            // Base ModelTexture_N -- baked directly into the model's own texture-unit table
+            // (WEAPON_BLADE/OBJECT_SKIN promoted to HARDCODED, same as VPathPopulate does for a
+            // freshly-attached armor piece) rather than bound at runtime. Vanilla 3.3.5a only
+            // auto-binds ModelTexture_1/2 natively for Head/Shoulder; for weapons nothing else
+            // does it, which is why an otherwise-correctly-resolved weapon renders with a blank/
+            // white texture. Baking it into the served bytes means the very first load already has
+            // the right texture -- no per-frame render-context matching or BindTexSlot call needed.
+            char texPath[264] = {};
+            if (texName && *texName)
+                BuildTexPath(texPath, sizeof(texPath), texName, raceCode, genderStr,
+                             pathFlags, wcfg.folder, false,
+                             customFolder[0] ? customFolder : nullptr, stem);
+
+            // Sidecar material patch (WXLItemDisplayModelMaterials.csv) -- extra layers beyond
+            // ModelTexture_1/2 (glow, tint, edgefade...). Independent of texPath above; either or
+            // both can be empty and VPathPopulateGlobal just skips whichever step has nothing to do.
+            char matTexSpec[2048] = {};
+            BuildMaterialPatchSpecWeaponFallback(matTexSpec, sizeof(matTexSpec), displayId, modelColumn, 0, stem,
+                                   raceCode, genderStr, wcfg.folder, false,
+                                   customFolder[0] ? customFolder : nullptr, stem);
+            if (!matTexSpec[0])
+                EquipLog("  weapon patch: model=%u '%s' -- no material sidecar rows", modelColumn, stem);
+
+            if (!texPath[0] && !matTexSpec[0])
+            {
+                EquipLog("  weapon patch: model=%u '%s' -- nothing to bake (no ModelTexture_N, "
+                         "no material sidecar rows)", modelColumn, stem);
+                return;
+            }
+
+            // VPathPopulateGlobal is a no-op (returns true, doesn't re-register) if this exact path
+            // was already registered by an earlier call -- e.g. PreregisterSidecarWeapons() already
+            // did this at startup, and this is a later reactive call for the same displayId. Cheap
+            // and safe to call from both the eager and reactive paths without tracking which one won.
+            bool registered = VPathPopulateGlobal(modelPath, texPath[0] ? texPath : nullptr,
+                                                   matTexSpec[0] ? matTexSpec : nullptr);
+            EquipLog("  weapon patch: model=%u path='%s' tex='%s' spec='%s' registered=%d",
+                     modelColumn, modelPath, texPath, matTexSpec, registered ? 1 : 0);
+        };
+
+        patchWeaponModel(modelName1, texName1, 0);
+        patchWeaponModel(modelName2, texName2, 1);
+
+        // TODO: attaching an *additional* M2 to a weapon (as opposed to patching the one the client
+        // already loads) still needs the same three pieces the old comment here described: a real
+        // attach-point RE pass for weapon-specific AT_ ids, SafeGetRenderCtx(owner28, path), and the
+        // BindTexSlot/AttachToScene sequence the armor path uses. Out of scope for the baked-texture
+        // and material-patch features above, neither of which need it.
+    }
+
+    // Walks every itemEntry -> displayId mapping known at sidecar-load time (WXLItemEntryDisplay.csv)
+    // and registers its weapon patch immediately, before any character -- including the char-select
+    // preview model -- has a chance to load it first.
+    //
+    // Why this exists: VPathPopulateGlobal is explicitly process-lifetime and path-keyed, not
+    // per-character (see its doc comment in VirtualPath.hpp), so it was always meant to support being
+    // populated ahead of time rather than only reactively. The reactive-only path (OnWeaponVisualChange
+    // registering on first equip) loses the race against the client's own char-select preview load for
+    // whatever weapon a character logs in already wielding -- that preview happens before the
+    // character ever exists as an object our hooks can see, so no reactive event can possibly fire in
+    // time. Pre-registering everything the sidecar table knows about at startup closes that gap
+    // entirely: by the time char-select even renders a model, every known custom weapon's override is
+    // already sitting in g_globalOverrides.
+    static void PreregisterSidecarWeapons()
+    {
+        if (g_sidecarItemDisplay.empty()) return;
+        EquipLog("weapon preregister: patching %zu sidecar-known weapon(s) ahead of char-select",
+                 g_sidecarItemDisplay.size());
+        for (const auto& [itemEntry, displayId] : g_sidecarItemDisplay)
+            PatchWeaponModelByDisplayId(displayId, itemEntry, nullptr);
+    }
+
     // ─── Event handler implementations ───────────────────────────────────────────
 
     // Tracks weapon-visual field changes in g_weaponAttached and, once the item entry resolves to a
@@ -2138,153 +2317,7 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
         if (displayId == 0)
             return;
 
-        // Same ItemDisplayInfo lookup OnItemSlotChange already uses for armor, just fed a
-        // self-resolved displayId instead of one read off itemDataPtr.
-        alignas(4) uint8_t dispBuf[db2::itemdisplayinfo::kRecordSize] = {};
-        uint32_t ok = Native<db2::itemdisplayinfo::LookupFn>(db2::itemdisplayinfo::kLookup)(
-            reinterpret_cast<void*>(db2::itemdisplayinfo::kStorageObject), nullptr, displayId, dispBuf);
-        if (!ok)
-        {
-            EquipLog("  weapon ItemDisplayInfo lookup FAILED (displayId=%u)", displayId);
-            return;
-        }
-
-        const char* modelName1 = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffModel1);
-        const char* modelName2 = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffModel2);
-        const char* texName1   = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffTex1);
-        const char* texName2   = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffTex2);
-
-        EquipLog("  weapon model resolved: displayId=%u model1='%s' model2='%s' tex1='%s' tex2='%s'",
-                 displayId,
-                 modelName1 ? modelName1 : "(null)", modelName2 ? modelName2 : "(null)",
-                 texName1 ? texName1 : "(null)", texName2 ? texName2 : "(null)");
-
-        // ─── Sidecar material patching for the native weapon model ──────────────────
-        //
-        // Unlike armor, weapons don't go through AttachEntry/GetRenderCtx here: the client already
-        // natively resolves ModelName_1/2 off ItemDisplayInfo and loads/attaches that M2 itself at
-        // AT_HandRight/AT_HandLeft (and the ranged equivalents). There's nothing for this module to
-        // attach. What sidecar WXLItemDisplayModelMaterials.csv rows *can* still do is patch extra
-        // material/texture layers directly into that same M2's bytes -- glow, edgefade, tint overlays,
-        // anything ModelTexture_1/2 alone can't express -- via VPathPopulateGlobal, which registers a
-        // patched version of the model under its own real (unmangled) archive path. Every future load
-        // of that exact path, by any character, is transparently served the patched bytes; no new
-        // model needs to be attached and no AttachEntry/GetRenderCtx/BindTexSlot plumbing is needed.
-        //
-        // This only works because the patch is keyed on the model's own path, not on a per-wearer
-        // mangled "_wxl_" name (that's what VPathPopulate/AttachEntry are for). That's exactly right
-        // for weapons: the extra layer is a property of the weapon model itself, not of who's holding
-        // it, so a single global registration the first time any player equips displayId covers every
-        // subsequent equip by anyone.
-        LoadSidecarModels(); // no-op after the first call; ensures the materials sidecar is in memory
-
-        const char* icon2str = *reinterpret_cast<const char**>(dispBuf + db2::itemdisplayinfo::kOffIcon2);
-        uint32_t icon2flags = 0;
-        char customFolder[64] = {};
-        if (icon2str && reinterpret_cast<uintptr_t>(icon2str) > 0x10000
-            && *icon2str && (*icon2str == ':' || (*icon2str >= '0' && *icon2str <= '9')))
-        {
-            uint32_t dummyA_l = 0, dummyA_r = 0, dummyB_l = 0, dummyB_r = 0;
-            ParseIcon2(icon2str, &dummyA_l, &dummyA_r, &dummyB_l, &dummyB_r,
-                       &icon2flags, customFolder, sizeof(customFolder));
-        }
-
-        // Weapon models are not race/gender suffixed by default (matches kSlotConfig's Weapon rows,
-        // defUseRace=defUseGender=false); Icon2 flag 0x80 can still force it for an oddball retail
-        // export that does need per-race/gender weapon variants.
-        const uint32_t pathFlags = (icon2flags & kFlagForceModelRaceGender) ? 0u : (0x2u | 0x4u);
-        const bool needsRaceGender = (pathFlags & (0x2u | 0x4u)) != (0x2u | 0x4u);
-
-        // Only resolve ChrRaces (via owner28, the same "real CMO" pointer the armor path calls cmo)
-        // when a forced-race/gender weapon path could actually need it -- the common case never
-        // touches this and keeps raceCode/genderStr as empty, unused strings.
-        const char* raceCode  = "";
-        const char* genderStr = "";
-        if (needsRaceGender && owner28)
-        {
-            uint32_t raceId = GuardedReadU32(reinterpret_cast<uint8_t*>(owner28) + m2::kOffCmoRace);
-            uint32_t low    = *reinterpret_cast<uint32_t*>(db2::chrraces::kMinId);
-            uint32_t high   = *reinterpret_cast<uint32_t*>(db2::chrraces::kMaxId);
-            if (raceId >= low && raceId <= high)
-            {
-                uint8_t* idTable = *reinterpret_cast<uint8_t**>(db2::chrraces::kIdTable);
-                void* chrRec = *reinterpret_cast<void**>(idTable + (raceId - low) * sizeof(void*));
-                if (chrRec)
-                    raceCode = *reinterpret_cast<const char**>(
-                        reinterpret_cast<uint8_t*>(chrRec) + db2::chrraces::kOffRecordPrefix);
-            }
-            uint32_t genderIdx = GuardedReadU32(reinterpret_cast<uint8_t*>(owner28) + m2::kOffCmoGender);
-            genderStr = *reinterpret_cast<const char**>(db2::genderstrings::kTable + genderIdx * sizeof(void*));
-            if (!raceCode) raceCode = "";
-            if (!genderStr) genderStr = "";
-        }
-
-        static const uint32_t kWeaponModelSlotIndex[3] = { 11, 12, 13 }; // main/off/ranged -> kSlotConfig
-        const SlotConfig& wcfg = kSlotConfig[kWeaponModelSlotIndex[a.slot]];
-
-        auto patchWeaponModel = [&](const char* modelName, const char* texName, uint32_t modelColumn)
-        {
-            if (!modelName || !*modelName) return;
-
-            // Defensive ":geosets" strip -- collection-style suffixes aren't meaningful here since
-            // we're patching the existing native model in place, not filtering attached geometry.
-            char stem[264];
-            const char* colon = std::strchr(modelName, ':');
-            size_t len = colon ? static_cast<size_t>(colon - modelName) : std::strlen(modelName);
-            if (len >= sizeof(stem)) len = sizeof(stem) - 1;
-            std::memcpy(stem, modelName, len);
-            stem[len] = '\0';
-            if (!stem[0]) return;
-
-            if (needsRaceGender && (!*raceCode || !*genderStr))
-            {
-                EquipLog("  weapon patch: model=%u '%s' -- forced race/gender path requested "
-                         "(Icon2 flag 0x80) but race/gender could not be resolved, skipping", modelColumn, stem);
-                return;
-            }
-
-            char modelPath[264];
-            BuildSlotPath(modelPath, stem, raceCode, genderStr, pathFlags, wcfg.folder, false,
-                          customFolder[0] ? customFolder : nullptr);
-
-            // Base ModelTexture_N -- baked directly into the model's own texture-unit table
-            // (WEAPON_BLADE/OBJECT_SKIN promoted to HARDCODED, same as VPathPopulate does for a
-            // freshly-attached armor piece) rather than bound at runtime. Vanilla 3.3.5a only
-            // auto-binds ModelTexture_1/2 natively for Head/Shoulder; for weapons nothing else
-            // does it, which is why an otherwise-correctly-resolved weapon renders with a blank/
-            // white texture. Baking it into the served bytes means the very first load already has
-            // the right texture -- no per-frame render-context matching or BindTexSlot call needed.
-            char texPath[264] = {};
-            if (texName && *texName)
-                BuildTexPath(texPath, sizeof(texPath), texName, raceCode, genderStr,
-                             pathFlags, wcfg.folder, false,
-                             customFolder[0] ? customFolder : nullptr, stem);
-
-            // Sidecar material patch (WXLItemDisplayModelMaterials.csv) -- extra layers beyond
-            // ModelTexture_1/2 (glow, tint, edgefade...). Independent of texPath above; either or
-            // both can be empty and VPathPopulateGlobal just skips whichever step has nothing to do.
-            char matTexSpec[2048] = {};
-            BuildMaterialPatchSpecWeaponFallback(matTexSpec, sizeof(matTexSpec), displayId, modelColumn, 0, stem,
-                                   raceCode, genderStr, wcfg.folder, false,
-                                   customFolder[0] ? customFolder : nullptr, stem);
-            if (!matTexSpec[0])
-                EquipLog("  weapon patch: model=%u '%s' -- no material sidecar rows", modelColumn, stem);
-
-            if (!texPath[0] && !matTexSpec[0])
-            {
-                EquipLog("  weapon patch: model=%u '%s' -- nothing to bake (no ModelTexture_N, "
-                         "no material sidecar rows)", modelColumn, stem);
-                return;
-            }
-
-            bool registered = VPathPopulateGlobal(modelPath, texPath[0] ? texPath : nullptr,
-                                                   matTexSpec[0] ? matTexSpec : nullptr);
-            EquipLog("  weapon patch: model=%u path='%s' tex='%s' spec='%s' registered=%d",
-                     modelColumn, modelPath, texPath, matTexSpec, registered ? 1 : 0);
-        };
-
-        patchWeaponModel(modelName1, texName1, 0);
-        patchWeaponModel(modelName2, texName2, 1);
+        PatchWeaponModelByDisplayId(displayId, a.itemEntry, owner28);
 
         // TODO: attaching an *additional* M2 to a weapon (as opposed to patching the one the client
         // already loads) still needs the same three pieces the old comment here described: a real
