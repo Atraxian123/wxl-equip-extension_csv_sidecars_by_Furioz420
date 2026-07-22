@@ -842,7 +842,6 @@ namespace wxl::scripts::equipextension
             return false;
         }
         VPathLog("  VPathPopulate: mdx '%s' -> %zu bytes", normPath, mdxBytes.size());
-        PatchReplaceableTextureTypes(mdxBytes, texPath);
 
         // Read real 00.skin bytes.
         char rSkin[264];
@@ -851,8 +850,18 @@ namespace wxl::scripts::equipextension
         ReadGameFile(rSkin, skinBytes); // skin may be absent for some models; that is OK
         if (!skinBytes.empty())
             ApplySkinByteFilter(skinBytes, sorted, n);
+
+        // Material-CSV texture-value patching runs BEFORE the base ModelTexture_N bake so an
+        // explicit sidecar row for a given TextureType (e.g. OBJECT_SKIN=2, WEAPON_BLADE=3) claims
+        // and HARDCODEs its own texture-unit records first. PatchReplaceableTextureTypes below only
+        // ever matches records still declaring WEAPON_BLADE/OBJECT_SKIN, so anything the material
+        // spec just claimed is already HARDCODED and invisible to it -- the CSV value wins instead
+        // of being silently pre-empted by the base Texture column, which is what the old
+        // (reverse) ordering did to any material row targeting TextureType 2 or 3.
         if (!skinBytes.empty())
             PatchTargetedMaterialTextures(mdxBytes, skinBytes, materialPatchSpec);
+        PatchReplaceableTextureTypes(mdxBytes, texPath);
+
         VPathLog("  VPathPopulate: skin '%s' -> %zu bytes", rSkin, skinBytes.size());
         VPathLog("  VPathPopulate: vMdx='%s'", vMdx);
         VPathLog("  VPathPopulate: vSkin='%s'", vSkin);
@@ -902,28 +911,25 @@ namespace wxl::scripts::equipextension
             return false;
         }
 
-        // Same texture-baking step VPathPopulate applies for a freshly-attached model: promote
-        // WEAPON_BLADE/OBJECT_SKIN replaceable texture slots to HARDCODED and write texPath as
-        // the string those slots now point at, in one pass so records that were already
-        // HARDCODED before this call (e.g. a particle emitter's own baked-in texture) are never
-        // touched. Plain byte patch on mdxBytes only (no skin/geoset involvement), so it's just
-        // as valid to apply globally here as per-cmo in VPathPopulate -- the model's own
-        // texture-unit table doesn't know or care whether the caller is a per-wearer virtual
-        // model or a shared global one.
-        if (hasTexPath)
-        {
-            PatchReplaceableTextureTypes(mdxBytes, texPath);
-        }
-
         char rSkin[264];
         RealSkinPath(rSkin, sizeof(rSkin), normPath);
         std::vector<uint8_t> skinBytes;
         ReadGameFile(rSkin, skinBytes); // skin may be absent for some models; that is OK
 
+        // Material-CSV texture-value patching runs BEFORE the base ModelTexture_N bake -- see the
+        // matching comment in VPathPopulate above. A sidecar row explicitly targeting TextureType 2
+        // (OBJECT_SKIN) or 3 (WEAPON_BLADE) claims and HARDCODEs its own texture-unit records first;
+        // PatchReplaceableTextureTypes then only promotes whatever WEAPON_BLADE/OBJECT_SKIN records
+        // are still left, so the CSV value wins instead of being silently pre-empted by texPath.
         if (hasMatSpec && !skinBytes.empty())
             PatchTargetedMaterialTextures(mdxBytes, skinBytes, materialPatchSpec);
         else if (hasMatSpec)
             VPathLog("  VPathPopulateGlobal: no skin for '%s', materialPatchSpec skipped", normPath);
+
+        if (hasTexPath)
+        {
+            PatchReplaceableTextureTypes(mdxBytes, texPath);
+        }
 
         VPathLog("  VPathPopulateGlobal: '%s' -> mdx=%zu skin=%zu bytes (tex='%s' spec='%s')",
                  normPath, mdxBytes.size(), skinBytes.size(),

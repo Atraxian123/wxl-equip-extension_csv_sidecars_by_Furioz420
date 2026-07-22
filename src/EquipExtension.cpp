@@ -1433,117 +1433,64 @@ namespace wxl::scripts::equipextension
         return (a && *a) ? a : ((b && *b) ? b : "");
     }
 
-    static bool IsNormalHeadShoulderEdgeFadeMaterial(bool isCollection,
-                                                     const char* slotFolder,
-                                                     const char* modelName,
-                                                     const SidecarMaterialEntry& m) noexcept
-    {
-        if (isCollection || m.textureType != 3) return false;
-        return ContainsCI(slotFolder, "Head") ||
-               ContainsCI(slotFolder, "Shoulder") ||
-               ContainsCI(modelName, "helm_") ||
-               ContainsCI(modelName, "shoulder_");
-    }
-
-    static bool HasTargetedMaterialRows(uint32_t displayId,
-                                        uint32_t modelColumn,
-                                        uint32_t partIndex,
-                                        const char* modelName,
-                                        const char* slotFolder,
-                                        bool isCollection) noexcept
-    {
-        auto it = g_sidecarMaterials.find(displayId);
-        if (it == g_sidecarMaterials.end()) return false;
-        for (const SidecarMaterialEntry& m : it->second)
-        {
-            if (!MaterialEntryMatches(m, modelColumn, partIndex, modelName)) continue;
-            const bool edgeFadeHide =
-                IsNormalHeadShoulderEdgeFadeMaterial(isCollection, slotFolder, modelName, m);
-            const bool hideMode = edgeFadeHide ||
-                                  ContainsCI(m.targetMode, "Hide") ||
-                                  StartsWithCI(m.texture, "__hide__") ||
-                                  StartsWithCI(m.texture, "hide");
-            const bool slotTargetMode = ContainsCI(m.targetMode, "SlotGeosets");
-            const bool skinMapTargetMode = ContainsCI(m.targetMode, "SkinMapOnly");
-            const bool hasTargets =
-                m.targetBatchIndexes[0] || m.targetSkinSectionIds[0] ||
-                ((slotTargetMode || skinMapTargetMode) &&
-                 (m.batchIndexes[0] || m.skinSectionIds[0]));
-            if (!hasTargets && !edgeFadeHide) continue;
-            if (!isCollection && !hideMode && m.layer == 0 && m.textureType == 2) continue;
-            return true;
-        }
-        return false;
-    }
-
-    static void BuildMaterialPatchSpec(char* out, size_t outSz,
-                                       uint32_t displayId,
-                                       uint32_t modelColumn,
-                                       uint32_t partIndex,
-                                       const char* modelName,
-                                       const char* raceCode,
-                                       const char* genderStr,
-                                       const char* slotFolder,
-                                       bool isCollection,
-                                       const char* customFolder,
-                                       const char* modelStem)
+    // Armor-side texture-value-baking loop. This is the counterpart to
+    // BuildMaterialPatchSpecWeaponFallback below: bakes each matching sidecar material row's
+    // Texture into every texture-unit record on the model declaring that row's TextureType,
+    // via PatchTargetedMaterialTextures's TextureType-only matching. Deliberately does NOT
+    // reinstate the hide/edgefade/targeted-batch overlay system that used to live in
+    // IsNormalHeadShoulderEdgeFadeMaterial / HasTargetedMaterialRows / BuildMaterialPatchSpec --
+    // rows with TargetMode=Hide or a __hide__/hide texture value are skipped outright rather than
+    // hiding anything, and TargetBatchIndexes/TargetSkinSectionIDs/BatchIndexes/SkinSectionIDs are
+    // threaded through only because ParseMaterialPatchSpec requires a non-empty batch/section list
+    // to accept a non-hide patch entry at all -- they are never consulted for choosing which
+    // texture-unit records get patched (that's TextureType alone).
+    static void BuildMaterialPatchSpecArmor(char* out, size_t outSz,
+                                            uint32_t displayId,
+                                            uint32_t modelColumn,
+                                            uint32_t partIndex,
+                                            const char* modelName,
+                                            const char* raceCode,
+                                            const char* genderStr,
+                                            const char* slotFolder,
+                                            bool isCollection,
+                                            const char* customFolder,
+                                            const char* modelStem)
     {
         if (!out || outSz == 0) return;
         out[0] = '\0';
 
         auto it = g_sidecarMaterials.find(displayId);
         if (it == g_sidecarMaterials.end()) return;
-        if (!HasTargetedMaterialRows(displayId, modelColumn, partIndex, modelName,
-                                     slotFolder, isCollection)) return;
 
         size_t used = 0;
         for (const SidecarMaterialEntry& m : it->second)
         {
             if (!MaterialEntryMatches(m, modelColumn, partIndex, modelName)) continue;
-            const bool edgeFadeHide =
-                IsNormalHeadShoulderEdgeFadeMaterial(isCollection, slotFolder, modelName, m);
-            const bool hideMode = edgeFadeHide ||
-                                  ContainsCI(m.targetMode, "Hide") ||
-                                  StartsWithCI(m.texture, "__hide__") ||
-                                  StartsWithCI(m.texture, "hide");
-            if (!isCollection && !hideMode && m.layer == 0 && m.textureType == 2) continue;
+            if (m.textureType == static_cast<uint32_t>(-1)) continue; // no type, nothing to key off
+            if (ContainsCI(m.targetMode, "Hide") ||
+                StartsWithCI(m.texture, "__hide__") || StartsWithCI(m.texture, "hide"))
+                continue; // hide overlay intentionally not reinstated for armor
 
             const bool slotTargetMode = ContainsCI(m.targetMode, "SlotGeosets");
             const bool skinMapTargetMode = ContainsCI(m.targetMode, "SkinMapOnly");
-            const bool collectionSkinMapTargets =
-                (isCollection || skinMapTargetMode) && m.batchIndexes[0] && !edgeFadeHide;
-            const char* targetBatches = collectionSkinMapTargets
-                ? m.batchIndexes
-                : FirstNonEmpty(m.targetBatchIndexes, slotTargetMode ? m.batchIndexes : "");
-            const char* targetSections = collectionSkinMapTargets
-                ? ""
-                : FirstNonEmpty(m.targetSkinSectionIds, slotTargetMode ? m.skinSectionIds : "");
-            if (!targetBatches[0] && !targetSections[0] && !edgeFadeHide) continue;
+            const char* targetBatches = FirstNonEmpty(
+                m.targetBatchIndexes, (slotTargetMode || skinMapTargetMode) ? m.batchIndexes : "");
+            const char* targetSections = FirstNonEmpty(
+                m.targetSkinSectionIds, (slotTargetMode || skinMapTargetMode) ? m.skinSectionIds : "");
+            // Not used to select records (TextureType alone does that); only present so the spec
+            // parser accepts this as a valid non-hide entry.
+            if (!targetBatches[0] && !targetSections[0]) continue;
 
+            if (!m.texture[0]) continue;
             char texPath[264] = {};
-            if (edgeFadeHide)
-            {
-                std::strncpy(texPath, "__hide__edgefade", sizeof(texPath) - 1);
-                texPath[sizeof(texPath) - 1] = '\0';
-            }
-            else if (hideMode)
-            {
-                std::strncpy(texPath, "__hide__", sizeof(texPath) - 1);
-                texPath[sizeof(texPath) - 1] = '\0';
-            }
-            else
-            {
-                const char* folder = m.folder[0] ? m.folder : customFolder;
-                BuildTexPath(texPath, sizeof(texPath), m.texture, raceCode, genderStr, 0,
-                             slotFolder, isCollection, folder, modelStem);
-            }
+            const char* folder = m.folder[0] ? m.folder : customFolder;
+            BuildTexPath(texPath, sizeof(texPath), m.texture, raceCode, genderStr, 0,
+                         slotFolder, isCollection, folder, modelStem);
             if (!texPath[0]) continue;
 
             char item[768];
-            const uint32_t textureType =
-                m.textureType == static_cast<uint32_t>(-1) ? 0xffffffffu : m.textureType;
             int n = std::snprintf(item, sizeof(item), "%s%u:%u:%s:%s=%s",
-                                  used ? "|" : "", m.layer, textureType,
+                                  used ? "|" : "", m.layer, m.textureType,
                                   targetBatches, targetSections, texPath);
             if (n <= 0) continue;
             const size_t len = static_cast<size_t>(n);
@@ -2553,9 +2500,9 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
 
                 char matTexSpec[2048] = {};
                 const uint32_t modelColumn = (label && label[1] == '1') ? 0u : 1u;
-                BuildMaterialPatchSpec(matTexSpec, sizeof(matTexSpec), displayId,
-                                       modelColumn, idx, stem, raceCode, genderStr,
-                                       cfg.folder, isCollection, customFolder, stem);
+                BuildMaterialPatchSpecArmor(matTexSpec, sizeof(matTexSpec), displayId,
+                                            modelColumn, idx, stem, raceCode, genderStr,
+                                            cfg.folder, isCollection, customFolder, stem);
 
                 EquipLog("  %s[%u]: attach=%u path='%s' tex='%s' mat='%s' geoCount=%u",
                          label, idx, attach, modelPath, texPath[0] ? texPath : "(none)",
@@ -2629,10 +2576,10 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
                                  sc.folder[0] ? sc.folder : nullptr, sc.model);
 
                 char matTexSpec[2048] = {};
-                BuildMaterialPatchSpec(matTexSpec, sizeof(matTexSpec), displayId,
-                                       static_cast<uint32_t>(-1), sidecarIndex, sc.model,
-                                       raceCode, genderStr, cfg.folder, isCollectionPath,
-                                       sc.folder[0] ? sc.folder : nullptr, sc.model);
+                BuildMaterialPatchSpecArmor(matTexSpec, sizeof(matTexSpec), displayId,
+                                            static_cast<uint32_t>(-1), sidecarIndex, sc.model,
+                                            raceCode, genderStr, cfg.folder, isCollectionPath,
+                                            sc.folder[0] ? sc.folder : nullptr, sc.model);
 
                 EquipLog("  SC[%u]: attach=%u path='%s' tex='%s' mat='%s' geoCount=%u slot=%u",
                          sidecarIndex, attach, modelPath, texPath[0] ? texPath : "(none)",
