@@ -88,16 +88,11 @@ namespace wxl::scripts::equipextension
     {
         uint32_t modelIndex  = static_cast<uint32_t>(-1);
         uint32_t modelColumn = static_cast<uint32_t>(-1);
-        uint32_t layer       = static_cast<uint32_t>(-1);
         uint32_t textureType = static_cast<uint32_t>(-1);
         char     folder[32]  = {};
         char     model[264]  = {};
         char     texture[264] = {};
-        char     skinSectionIds[256] = {};
-        char     batchIndexes[256] = {};
-        char     targetSkinSectionIds[256] = {};
-        char     targetBatchIndexes[256] = {};
-        char     targetMode[32] = {};
+        char     targetMode[32] = {}; // only "Hide" is consulted now, to skip a row entirely
     };
 
     // One attachment entry per attached M2. Keyed by CharModelObject pointer in g_attached.
@@ -110,7 +105,7 @@ namespace wxl::scripts::equipextension
         char        keyBuf[264] = {};        // real M2 path (used for matching/dedup)
         char        mangledKeyBuf[264] = {}; // virtual _wxl_ path for GetRenderCtx (collection only)
         char        texBuf[264] = {};    // BLP path for BindTexSlot on re-attach
-        char        matTexBuf[2048] = {}; // batch-scoped material texture patches for virtual M2 bytes
+        char        matTexBuf[2048] = {}; // TextureType-keyed material texture patches for virtual M2 bytes
         GeosetFilter geoFilter  = {};
         BoneRemap    boneRemap  = {};
         uint32_t    mergeKey = 0; // non-zero keeps logical semicolon collection models separate
@@ -1154,19 +1149,20 @@ namespace wxl::scripts::equipextension
         const int cModelIndex = FindCsvColumn(header, "ModelIndex");
         const int cModelColumn = FindCsvColumn(header, "ModelColumn");
         const int cModel = FindCsvColumn(header, "Model");
-        const int cLayer = FindCsvColumn(header, "Layer");
         const int cTextureType = FindCsvColumn(header, "TextureType");
         const int cFolder = FindCsvColumn(header, "Folder");
         const int cTexture = FindCsvColumn(header, "Texture");
-        const int cSkinSectionIds = FindCsvColumn(header, "SkinSectionIDs");
-        const int cBatchIndexes = FindCsvColumn(header, "BatchIndexes");
-        const int cTargetSkinSectionIds = FindCsvColumn(header, "TargetSkinSectionIDs");
-        const int cTargetBatchIndexes = FindCsvColumn(header, "TargetBatchIndexes");
         const int cTargetMode = FindCsvColumn(header, "TargetMode");
+        // NOTE: Layer, SkinSectionIDs, BatchIndexes, TargetSkinSectionIDs, and TargetBatchIndexes
+        // are intentionally not looked up here -- texture-value patching is TextureType-keyed only
+        // (see PatchTargetedMaterialTextures in VirtualPath.cpp), and the hide-by-batch machinery
+        // those columns used to feed has been removed along with them. MaterialResourcesID and
+        // FileDataID were never read by this loader either; all seven of those columns can be
+        // dropped from the CSV entirely.
 
-        if (cDisplay < 0 || cLayer < 0 || cTexture < 0)
+        if (cDisplay < 0 || cTexture < 0)
         {
-            EquipLog("material sidecar '%s': missing DisplayID, Layer, or Texture column", path);
+            EquipLog("material sidecar '%s': missing DisplayID or Texture column", path);
             return;
         }
 
@@ -1183,17 +1179,12 @@ namespace wxl::scripts::equipextension
             e.modelColumn = ParseModelColumn(CsvField(row, cModelColumn));
             if (e.modelColumn == static_cast<uint32_t>(-1))
                 e.modelColumn = ParseModelColumn(CsvField(row, cModelIndex));
-            if (!ParseU32(CsvField(row, cLayer), &e.layer) || e.layer > 15) continue;
             if (cTextureType >= 0)
                 ParseU32(CsvField(row, cTextureType), &e.textureType);
 
             CopyString(e.folder, sizeof(e.folder), CsvField(row, cFolder));
             CopyString(e.model, sizeof(e.model), CsvField(row, cModel));
             CopyString(e.texture, sizeof(e.texture), CsvField(row, cTexture));
-            CopyString(e.skinSectionIds, sizeof(e.skinSectionIds), CsvField(row, cSkinSectionIds));
-            CopyString(e.batchIndexes, sizeof(e.batchIndexes), CsvField(row, cBatchIndexes));
-            CopyString(e.targetSkinSectionIds, sizeof(e.targetSkinSectionIds), CsvField(row, cTargetSkinSectionIds));
-            CopyString(e.targetBatchIndexes, sizeof(e.targetBatchIndexes), CsvField(row, cTargetBatchIndexes));
             CopyString(e.targetMode, sizeof(e.targetMode), CsvField(row, cTargetMode));
             if (!e.texture[0]) continue;
 
@@ -1425,25 +1416,18 @@ namespace wxl::scripts::equipextension
                 return false;
         }
 
-        return e.layer != static_cast<uint32_t>(-1) && e.texture[0];
-    }
-
-    static const char* FirstNonEmpty(const char* a, const char* b) noexcept
-    {
-        return (a && *a) ? a : ((b && *b) ? b : "");
+        return e.texture[0] != '\0';
     }
 
     // Armor-side texture-value-baking loop. This is the counterpart to
     // BuildMaterialPatchSpecWeaponFallback below: bakes each matching sidecar material row's
-    // Texture into every texture-unit record on the model declaring that row's TextureType,
-    // via PatchTargetedMaterialTextures's TextureType-only matching. Deliberately does NOT
-    // reinstate the hide/edgefade/targeted-batch overlay system that used to live in
-    // IsNormalHeadShoulderEdgeFadeMaterial / HasTargetedMaterialRows / BuildMaterialPatchSpec --
-    // rows with TargetMode=Hide or a __hide__/hide texture value are skipped outright rather than
-    // hiding anything, and TargetBatchIndexes/TargetSkinSectionIDs/BatchIndexes/SkinSectionIDs are
-    // threaded through only because ParseMaterialPatchSpec requires a non-empty batch/section list
-    // to accept a non-hide patch entry at all -- they are never consulted for choosing which
-    // texture-unit records get patched (that's TextureType alone).
+    // Texture into every texture-unit record on the model declaring that row's TextureType, via
+    // PatchTargetedMaterialTextures's TextureType-only matching in VirtualPath.cpp. The CSV's
+    // Layer, SkinSectionIDs, BatchIndexes, TargetSkinSectionIDs, and TargetBatchIndexes columns are
+    // no longer read at all (see LoadMaterialSidecarFile / SidecarMaterialEntry) -- there is no
+    // hide/edgefade/targeted-batch overlay any more, for either armor or weapons. A row with
+    // TargetMode=Hide (or a __hide__/hide texture value) is simply skipped, since there is no
+    // longer any data source to say which batches such a row would apply to.
     static void BuildMaterialPatchSpecArmor(char* out, size_t outSz,
                                             uint32_t displayId,
                                             uint32_t modelColumn,
@@ -1467,21 +1451,11 @@ namespace wxl::scripts::equipextension
         {
             if (!MaterialEntryMatches(m, modelColumn, partIndex, modelName)) continue;
             if (m.textureType == static_cast<uint32_t>(-1)) continue; // no type, nothing to key off
+            if (!m.texture[0]) continue;
             if (ContainsCI(m.targetMode, "Hide") ||
                 StartsWithCI(m.texture, "__hide__") || StartsWithCI(m.texture, "hide"))
-                continue; // hide overlay intentionally not reinstated for armor
+                continue; // hide is no longer supported; skip rather than emit a dead entry
 
-            const bool slotTargetMode = ContainsCI(m.targetMode, "SlotGeosets");
-            const bool skinMapTargetMode = ContainsCI(m.targetMode, "SkinMapOnly");
-            const char* targetBatches = FirstNonEmpty(
-                m.targetBatchIndexes, (slotTargetMode || skinMapTargetMode) ? m.batchIndexes : "");
-            const char* targetSections = FirstNonEmpty(
-                m.targetSkinSectionIds, (slotTargetMode || skinMapTargetMode) ? m.skinSectionIds : "");
-            // Not used to select records (TextureType alone does that); only present so the spec
-            // parser accepts this as a valid non-hide entry.
-            if (!targetBatches[0] && !targetSections[0]) continue;
-
-            if (!m.texture[0]) continue;
             char texPath[264] = {};
             const char* folder = m.folder[0] ? m.folder : customFolder;
             BuildTexPath(texPath, sizeof(texPath), m.texture, raceCode, genderStr, 0,
@@ -1489,9 +1463,8 @@ namespace wxl::scripts::equipextension
             if (!texPath[0]) continue;
 
             char item[768];
-            int n = std::snprintf(item, sizeof(item), "%s%u:%u:%s:%s=%s",
-                                  used ? "|" : "", m.layer, m.textureType,
-                                  targetBatches, targetSections, texPath);
+            int n = std::snprintf(item, sizeof(item), "%s%u=%s",
+                                  used ? "|" : "", m.textureType, texPath);
             if (n <= 0) continue;
             const size_t len = static_cast<size_t>(n);
             if (len >= sizeof(item) || used + len >= outSz) break;
@@ -1544,45 +1517,22 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
         }
         if (!matMatch && !stemMatch) continue;
         if (!m.texture[0]) continue;
+        if (m.textureType == static_cast<uint32_t>(-1)) continue; // no type, nothing to key off
 
-        const bool hideMode = ContainsCI(m.targetMode, "Hide") ||
-                              StartsWithCI(m.texture, "__hide__") ||
-                              StartsWithCI(m.texture, "hide");
-
-        // batchIndexes/skinSectionIds are only valid as a targeting fallback when the row
-        // explicitly opts in via targetMode -- otherwise they may be geoset-filter columns
-        // repurposed for a different piece, and blindly wiring them into the combo-replace
-        // pass below can point a blend/glow layer at the wrong batch, which shows up as the
-        // OBJECT_SKIN texture bleeding through as the base instead of the intended layer.
-        // This mirrors HasTargetedMaterialRows/BuildMaterialPatchSpec's gating for armor rows.
-        const bool slotTargetMode = ContainsCI(m.targetMode, "SlotGeosets");
-        const bool skinMapTargetMode = ContainsCI(m.targetMode, "SkinMapOnly");
-        const char* targetBatches = FirstNonEmpty(
-            m.targetBatchIndexes, (slotTargetMode || skinMapTargetMode) ? m.batchIndexes : "");
-        const char* targetSections = FirstNonEmpty(
-            m.targetSkinSectionIds, (slotTargetMode || skinMapTargetMode) ? m.skinSectionIds : "");
-        if (!targetBatches[0] && !targetSections[0] && !hideMode) continue;
+        if (ContainsCI(m.targetMode, "Hide") ||
+            StartsWithCI(m.texture, "__hide__") || StartsWithCI(m.texture, "hide"))
+            continue; // hide is no longer supported; skip rather than emit a dead entry
 
         // build tex path using normalized stem
         char texPath[264] = {};
-        if (hideMode)
-        {
-            std::strncpy(texPath, "__hide__", sizeof(texPath) - 1);
-            texPath[sizeof(texPath) - 1] = '\0';
-        }
-        else
-        {
-            const char* folder = m.folder[0] ? m.folder : customFolder;
-            BuildTexPath(texPath, sizeof(texPath), m.texture, raceCode, genderStr, 0,
-                         slotFolder, isCollection, folder, normStem.c_str());
-        }
+        const char* folder = m.folder[0] ? m.folder : customFolder;
+        BuildTexPath(texPath, sizeof(texPath), m.texture, raceCode, genderStr, 0,
+                     slotFolder, isCollection, folder, normStem.c_str());
         if (!texPath[0]) continue;
 
-        const uint32_t textureType = m.textureType == static_cast<uint32_t>(-1) ? 0xffffffffu : m.textureType;
         char item[768];
-        int n = std::snprintf(item, sizeof(item), "%s%u:%u:%s:%s=%s",
-                              used ? "|" : "", m.layer, textureType,
-                              targetBatches ? targetBatches : "", targetSections ? targetSections : "", texPath);
+        int n = std::snprintf(item, sizeof(item), "%s%u=%s",
+                              used ? "|" : "", m.textureType, texPath);
         if (n <= 0) continue;
         const size_t len = static_cast<size_t>(n);
         if (len >= sizeof(item) || used + len >= outSz) break;
@@ -1590,8 +1540,8 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
         used += len;
         out[used] = '\0';
 
-        EquipLog("equip-extension: weapon fallback matched display=%u model='%s' texture='%s' layer=%u",
-                 displayId, m.model, m.texture, m.layer);
+        EquipLog("equip-extension: weapon fallback matched display=%u model='%s' texture='%s' textureType=%u",
+                 displayId, m.model, m.texture, m.textureType);
     }
 }
 

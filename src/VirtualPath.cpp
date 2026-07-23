@@ -293,57 +293,21 @@ namespace wxl::scripts::equipextension
 
         struct MaterialPatch
         {
-            uint32_t layer = 0xffffffffu;
             uint32_t textureType = 0xffffffffu;
-            uint16_t batches[64] = {};
-            uint16_t sections[64] = {};
-            uint32_t batchCount = 0;
-            uint32_t sectionCount = 0;
-            bool hide = false;
-            bool hideEdgeFade = false;
             const char* path = nullptr;
             size_t pathLen = 0;
         };
 
-        static bool StartsWithCI(const char* s, size_t len, const char* prefix) noexcept
-        {
-            if (!s || !prefix) return false;
-            size_t i = 0;
-            while (prefix[i])
-            {
-                if (i >= len) return false;
-                char a = s[i];
-                char b = prefix[i];
-                if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
-                if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
-                if (a != b) return false;
-                ++i;
-            }
-            return true;
-        }
-
-        static bool IsHidePath(const char* path, size_t pathLen) noexcept
-        {
-            return StartsWithCI(path, pathLen, "__hide__") ||
-                   StartsWithCI(path, pathLen, "hide");
-        }
-
-        static void ParseNumberList(const char* begin, const char* end,
-                                    uint16_t* out, uint32_t* count, uint32_t maxCount) noexcept
-        {
-            if (!out || !count || !begin || !end) return;
-            const char* p = begin;
-            while (p < end && *count < maxCount)
-            {
-                while (p < end && (*p < '0' || *p > '9')) ++p;
-                if (p >= end) break;
-                uint32_t value = 0;
-                while (p < end && *p >= '0' && *p <= '9')
-                    value = value * 10u + static_cast<uint32_t>(*p++ - '0');
-                if (value <= 0xffffu)
-                    out[(*count)++] = static_cast<uint16_t>(value);
-            }
-        }
+        // NOTE: this used to also carry layer/batch/section-list fields and a hide/edgefade mode,
+        // driven by the sidecar CSV's Layer, SkinSectionIDs, BatchIndexes, TargetSkinSectionIDs,
+        // and TargetBatchIndexes columns. Those columns are no longer read by the loader at all
+        // (see LoadMaterialSidecarFile in EquipExtension.cpp), so the hide-by-batch and edgefade
+        // machinery that depended on them (BatchMatchesPatch, BatchLooksLikeEdgeFade,
+        // RemoveHiddenBatches, IsHidePath, ParseNumberList, ContainsU16, and the batch/section
+        // fields on MaterialPatch) has been removed along with them -- there is no longer any data
+        // source to select which batches such a patch would apply to. What remains is exactly the
+        // TextureType-keyed value-baking behavior: each spec entry claims every texture-unit record
+        // of one declared TextureType and repoints it at one baked path.
 
         static uint32_t ParseMaterialPatchSpec(const char* spec,
                                                MaterialPatch* out,
@@ -358,34 +322,20 @@ namespace wxl::scripts::equipextension
                 const char* end = part;
                 while (*end && *end != '|') ++end;
 
-                const char* c1 = part;
-                while (c1 < end && *c1 != ':') ++c1;
-                const char* c2 = c1 < end ? c1 + 1 : end;
-                while (c2 < end && *c2 != ':') ++c2;
-                const char* c3 = c2 < end ? c2 + 1 : end;
-                while (c3 < end && *c3 != ':') ++c3;
-                const char* eq = c3 < end ? c3 + 1 : end;
+                const char* eq = part;
                 while (eq < end && *eq != '=') ++eq;
 
-                if (c1 < end && c2 < end && c3 < end && eq < end)
+                if (eq < end)
                 {
                     MaterialPatch p = {};
-                    p.layer = ParseU32Span(part, c1, 0xffffffffu);
-                    p.textureType = ParseU32Span(c1 + 1, c2, 0xffffffffu);
-                    ParseNumberList(c2 + 1, c3, p.batches, &p.batchCount, 64);
-                    ParseNumberList(c3 + 1, eq, p.sections, &p.sectionCount, 64);
+                    p.textureType = ParseU32Span(part, eq, 0xffffffffu);
                     p.path = eq + 1;
                     while (p.path < end && (*p.path == ' ' || *p.path == '\t')) ++p.path;
                     const char* pathEnd = end;
                     while (pathEnd > p.path && (pathEnd[-1] == ' ' || pathEnd[-1] == '\t')) --pathEnd;
                     p.pathLen = static_cast<size_t>(pathEnd - p.path);
-                    p.hideEdgeFade = StartsWithCI(p.path, p.pathLen, "__hide__edgefade");
-                    p.hide = p.hideEdgeFade || IsHidePath(p.path, p.pathLen);
-                    if (p.layer != 0xffffffffu && p.pathLen > 0 &&
-                        (p.hideEdgeFade || p.batchCount > 0 || p.sectionCount > 0))
-                    {
+                    if (p.textureType != 0xffffffffu && p.pathLen > 0)
                         out[count++] = p;
-                    }
                 }
 
                 if (!*end) break;
@@ -394,140 +344,32 @@ namespace wxl::scripts::equipextension
             return count;
         }
 
-        static bool ContainsU16(const uint16_t* values, uint32_t count, uint16_t value) noexcept
-        {
-            for (uint32_t i = 0; i < count; ++i)
-                if (values[i] == value) return true;
-            return false;
-        }
-
-        static bool BatchMatchesPatch(const MaterialPatch& patch,
-                                      const std::vector<uint8_t>& skinBytes,
-                                      uint32_t batchIndex,
-                                      size_t batchOfs,
-                                      uint32_t submeshCount,
-                                      uint32_t submeshOfs) noexcept
-        {
-            if (ContainsU16(patch.batches, patch.batchCount, static_cast<uint16_t>(batchIndex)))
-                return true;
-
-            if (patch.sectionCount == 0) return false;
-            const uint16_t skinSectionIndex = ReadU16(skinBytes, batchOfs + 0x04);
-            if (skinSectionIndex >= submeshCount) return false;
-            const size_t sub = submeshOfs + static_cast<size_t>(skinSectionIndex) * 0x30;
-            if (sub + 0x30 > skinBytes.size()) return false;
-            const uint16_t sectionId = ReadU16(skinBytes, sub + 0x00);
-            return ContainsU16(patch.sections, patch.sectionCount, sectionId);
-        }
-
-        static bool BatchLooksLikeEdgeFade(const std::vector<uint8_t>& skinBytes,
-                                           size_t batchOfs) noexcept
-        {
-            if (batchOfs + sizeof(wxl::structure::m2::M2Batch) > skinBytes.size()) return false;
-            const uint8_t flags = skinBytes[batchOfs + 0x00];
-            const uint16_t shaderId = ReadU16(skinBytes, batchOfs + 0x02);
-            return (flags & 0x80) != 0 && (shaderId == 0x4011 || shaderId == 0x8015);
-        }
-
-        static uint32_t RemoveHiddenBatches(std::vector<uint8_t>& skinBytes,
-                                            const std::vector<uint8_t>& hidden,
-                                            uint32_t batchCount,
-                                            uint32_t batchOfs) noexcept
-        {
-            if (hidden.empty() || batchCount == 0) return 0;
-            constexpr uint32_t kBatchStride = sizeof(wxl::structure::m2::M2Batch);
-
-            std::vector<uint8_t> kept;
-            kept.reserve(static_cast<size_t>(batchCount) * kBatchStride);
-            uint32_t removed = 0;
-            for (uint32_t bi = 0; bi < batchCount; ++bi)
-            {
-                const size_t b = batchOfs + static_cast<size_t>(bi) * kBatchStride;
-                if (bi < hidden.size() && hidden[bi])
-                {
-                    ++removed;
-                    continue;
-                }
-                kept.insert(kept.end(), skinBytes.begin() + b, skinBytes.begin() + b + kBatchStride);
-            }
-            if (removed == 0 || kept.empty()) return 0;
-
-            Align4(skinBytes);
-            const uint32_t newOfs = static_cast<uint32_t>(skinBytes.size());
-            skinBytes.insert(skinBytes.end(), kept.begin(), kept.end());
-            WriteU32(skinBytes, 0x24, static_cast<uint32_t>(kept.size() / kBatchStride));
-            WriteU32(skinBytes, 0x28, newOfs);
-            return removed;
-        }
-
         static void PatchTargetedMaterialTextures(std::vector<uint8_t>& modelBytes,
-                                                  std::vector<uint8_t>& skinBytes,
                                                   const char* materialPatchSpec) noexcept
         {
             if (!materialPatchSpec || !*materialPatchSpec) return;
-            if (skinBytes.size() < 0x2C || std::memcmp(skinBytes.data(), "SKIN", 4) != 0) return;
 
             MaterialPatch patches[16];
             const uint32_t patchCount = ParseMaterialPatchSpec(materialPatchSpec, patches, 16);
             if (!patchCount) return;
 
-            const uint32_t submeshCount = ReadU32(skinBytes, 0x1C);
-            const uint32_t submeshOfs = ReadU32(skinBytes, 0x20);
-            const uint32_t batchCount = ReadU32(skinBytes, 0x24);
-            const uint32_t batchOfs = ReadU32(skinBytes, 0x28);
-            if (submeshOfs > skinBytes.size() || batchOfs > skinBytes.size()) return;
-            if (submeshCount > (skinBytes.size() - submeshOfs) / 0x30) return;
-            if (batchCount > (skinBytes.size() - batchOfs) / sizeof(wxl::structure::m2::M2Batch)) return;
+            namespace fmt = wxl::structure::m2;
+            if (modelBytes.size() < sizeof(fmt::M2Header)) return;
+            if (ReadU32(modelBytes, 0x00) != fmt::kMagicMD20) return;
 
-            std::vector<uint8_t> hiddenBatches(batchCount, 0);
-            uint32_t markedHidden = 0;
-            for (uint32_t pi = 0; pi < patchCount; ++pi)
-            {
-                if (!patches[pi].hide) continue;
-                for (uint32_t bi = 0; bi < batchCount; ++bi)
-                {
-                    const size_t b = batchOfs + static_cast<size_t>(bi) * sizeof(wxl::structure::m2::M2Batch);
-                    const bool match = patches[pi].hideEdgeFade
-                        ? BatchLooksLikeEdgeFade(skinBytes, b)
-                        : BatchMatchesPatch(patches[pi], skinBytes, bi, b, submeshCount, submeshOfs);
-                    if (!match)
-                        continue;
-                    if (!hiddenBatches[bi])
-                    {
-                        hiddenBatches[bi] = 1;
-                        ++markedHidden;
-                    }
-                }
-            }
-
-            // Texture value patching is keyed purely on TextureType now: for each non-hide patch,
-            // every texture record on the model already declaring that type gets promoted to
-            // HARDCODED and repointed at the patch's path, in place. This mirrors what the client
-            // itself does with a model's native WEAPON_BLADE/OBJECT_SKIN records -- multiple
-            // records of the same declared type already resolve to a single .blp regardless of
-            // how many exist, so writing one path into all of them changes nothing structurally.
-            // Layer/BatchIndexes/SkinSectionIDs are no longer consulted for texture value
-            // selection (they still gate hide/edgefade above); a patch with no TextureType has no
-            // way to pick a texture record any more and is skipped. Two patches that target the
-            // same TextureType on one model: the first to run claims every record of that type
-            // (converting them to HARDCODED), so the second finds nothing left to match and is
-            // skipped -- deliberate, not a bug, for models that legitimately need two distinct
-            // simultaneous textures of one declared type, that case is not representable here.
+            // Texture value patching is keyed purely on TextureType: for each patch, every texture
+            // record on the model already declaring that type gets promoted to HARDCODED and
+            // repointed at the patch's path, in place. This mirrors what the client itself does
+            // with a model's native WEAPON_BLADE/OBJECT_SKIN records -- multiple records of the
+            // same declared type already resolve to a single .blp regardless of how many exist, so
+            // writing one path into all of them changes nothing structurally. Two patches that
+            // target the same TextureType on one model: the first to run claims every record of
+            // that type (converting them to HARDCODED), so the second finds nothing left to match
+            // and is skipped -- deliberate, not a bug; a model that legitimately needs two distinct
+            // simultaneous textures of one declared type is not representable here.
             uint32_t patchedRecords = 0;
             for (uint32_t pi = 0; pi < patchCount; ++pi)
             {
-                if (patches[pi].hide) continue;
-                if (patches[pi].textureType == 0xffffffffu)
-                {
-                    VPathLog("  VPathPopulate: material patch has no TextureType, skipped "
-                             "(texture-type-keyed patching requires it) spec='%s'", materialPatchSpec);
-                    continue;
-                }
-                if (patches[pi].pathLen == 0) continue;
-
-                namespace fmt = wxl::structure::m2;
-                if (modelBytes.size() < sizeof(fmt::M2Header)) continue;
-                if (ReadU32(modelBytes, 0x00) != fmt::kMagicMD20) continue;
                 uint32_t texCount = ReadU32(modelBytes, 0x50);
                 uint32_t texOfs = ReadU32(modelBytes, 0x54);
                 constexpr uint32_t kTexStride = sizeof(fmt::M2Texture);
@@ -574,13 +416,6 @@ namespace wxl::scripts::equipextension
             {
                 VPathLog("  VPathPopulate: material patch total records=%u spec='%s'",
                          patchedRecords, materialPatchSpec);
-            }
-
-            const uint32_t removed = RemoveHiddenBatches(skinBytes, hiddenBatches, batchCount, batchOfs);
-            if (removed || markedHidden)
-            {
-                VPathLog("  VPathPopulate: material hide marked=%u removed=%u spec='%s'",
-                         markedHidden, removed, materialPatchSpec);
             }
         }
 
@@ -857,9 +692,10 @@ namespace wxl::scripts::equipextension
         // ever matches records still declaring WEAPON_BLADE/OBJECT_SKIN, so anything the material
         // spec just claimed is already HARDCODED and invisible to it -- the CSV value wins instead
         // of being silently pre-empted by the base Texture column, which is what the old
-        // (reverse) ordering did to any material row targeting TextureType 2 or 3.
-        if (!skinBytes.empty())
-            PatchTargetedMaterialTextures(mdxBytes, skinBytes, materialPatchSpec);
+        // (reverse) ordering did to any material row targeting TextureType 2 or 3. This only ever
+        // touches modelBytes (the model's own texture-unit table), not skinBytes, so it no longer
+        // needs a skin file to be present at all.
+        PatchTargetedMaterialTextures(mdxBytes, materialPatchSpec);
         PatchReplaceableTextureTypes(mdxBytes, texPath);
 
         VPathLog("  VPathPopulate: skin '%s' -> %zu bytes", rSkin, skinBytes.size());
@@ -921,10 +757,9 @@ namespace wxl::scripts::equipextension
         // (OBJECT_SKIN) or 3 (WEAPON_BLADE) claims and HARDCODEs its own texture-unit records first;
         // PatchReplaceableTextureTypes then only promotes whatever WEAPON_BLADE/OBJECT_SKIN records
         // are still left, so the CSV value wins instead of being silently pre-empted by texPath.
-        if (hasMatSpec && !skinBytes.empty())
-            PatchTargetedMaterialTextures(mdxBytes, skinBytes, materialPatchSpec);
-        else if (hasMatSpec)
-            VPathLog("  VPathPopulateGlobal: no skin for '%s', materialPatchSpec skipped", normPath);
+        // This only ever touches modelBytes, not skinBytes, so it no longer needs a skin file.
+        if (hasMatSpec)
+            PatchTargetedMaterialTextures(mdxBytes, materialPatchSpec);
 
         if (hasTexPath)
         {
