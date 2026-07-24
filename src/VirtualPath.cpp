@@ -434,16 +434,15 @@ namespace wxl::scripts::equipextension
             if (texCount > (modelBytes.size() - texOfs) / kTexStride) return;
 
             const bool hasTexPath = texPath && *texPath;
+            if (!hasTexPath) return; // nothing to bake; OBJECT_SKIN records are left as-is
 
-            // First pass only classifies -- no mutation yet, and critically, no record here is
-            // ever picked up by matching on "is this HARDCODED", only on "is this WEAPON_BLADE /
-            // OBJECT_SKIN right now". A texture record that arrived already HARDCODED (almost
-            // always a particle emitter's own baked-in texture, authored directly into the base
-            // .m2 and never meant to be replaceable) is never a candidate, so it can't be
-            // clobbered by this function no matter what texPath is -- unlike the previous
-            // two-function split, where a second, separate "any HARDCODED record" rescan had no
-            // way to tell "just promoted this call" apart from "was always hardcoded".
-            uint32_t patchedWeaponBlade = 0;
+            // OBJECT_SKIN only. WEAPON_BLADE is a distinct, differently-purposed slot and is never
+            // touched here -- it is left exactly as the model declares it, so the only way it ever
+            // gets a texture is an explicit sidecar TextureType=3 row via
+            // PatchTargetedMaterialTextures. A record that arrived already HARDCODED (almost always
+            // a particle emitter's own baked-in texture, authored directly into the base .m2 and
+            // never meant to be replaceable) is never a candidate either, since matching here is
+            // purely "is this OBJECT_SKIN right now".
             uint32_t patchedObjectSkin = 0;
             uint32_t promoted[128];
             uint32_t promotedCount = 0;
@@ -451,28 +450,14 @@ namespace wxl::scripts::equipextension
             {
                 const size_t rec = static_cast<size_t>(texOfs) + static_cast<size_t>(i) * kTexStride;
                 const uint32_t texType = ReadU32(modelBytes, rec + 0x00);
-                if (texType == fmt::kTexTypeWeaponBlade)
-                {
-                    if (hasTexPath)
-                    {
-                        if (promotedCount < 128) promoted[promotedCount++] = i;
-                    }
-                    else
-                    {
-                        WriteU32(modelBytes, rec + 0x00, fmt::kTexTypeObjectSkin);
-                    }
-                    ++patchedWeaponBlade;
-                    continue;
-                }
-
-                if (hasTexPath && texType == fmt::kTexTypeObjectSkin)
+                if (texType == fmt::kTexTypeObjectSkin)
                 {
                     if (promotedCount < 128) promoted[promotedCount++] = i;
                     ++patchedObjectSkin;
                 }
             }
 
-            if (hasTexPath && promotedCount > 0)
+            if (promotedCount > 0)
             {
                 const size_t texLen = std::strlen(texPath);
                 if (modelBytes.size() + texLen + 1 <= 0xffffffffu)
@@ -495,14 +480,10 @@ namespace wxl::scripts::equipextension
                 }
             }
 
-            if (patchedWeaponBlade || patchedObjectSkin)
+            if (patchedObjectSkin)
             {
-                if (hasTexPath)
-                    VPathLog("  VPathPopulate: promoted replaceable texture types weaponBlade=%u objectSkin=%u -> HARDCODED",
-                             patchedWeaponBlade, patchedObjectSkin);
-                else
-                    VPathLog("  VPathPopulate: patched WEAPON_BLADE texture types=%u -> OBJECT_SKIN",
-                             patchedWeaponBlade);
+                VPathLog("  VPathPopulate: promoted replaceable OBJECT_SKIN texture types=%u -> HARDCODED",
+                         patchedObjectSkin);
             }
         }
 
@@ -687,14 +668,19 @@ namespace wxl::scripts::equipextension
             ApplySkinByteFilter(skinBytes, sorted, n);
 
         // Material-CSV texture-value patching runs BEFORE the base ModelTexture_N bake so an
-        // explicit sidecar row for a given TextureType (e.g. OBJECT_SKIN=2, WEAPON_BLADE=3) claims
-        // and HARDCODEs its own texture-unit records first. PatchReplaceableTextureTypes below only
-        // ever matches records still declaring WEAPON_BLADE/OBJECT_SKIN, so anything the material
-        // spec just claimed is already HARDCODED and invisible to it -- the CSV value wins instead
-        // of being silently pre-empted by the base Texture column, which is what the old
-        // (reverse) ordering did to any material row targeting TextureType 2 or 3. This only ever
-        // touches modelBytes (the model's own texture-unit table), not skinBytes, so it no longer
-        // needs a skin file to be present at all.
+        // explicit sidecar row claims and HARDCODEs its own texture-unit records first, whatever
+        // TextureType it declares -- PatchTargetedMaterialTextures keys purely on the sidecar's
+        // TextureType value, it is not limited to any particular type. PatchReplaceableTextureTypes
+        // below only ever matches records still declaring OBJECT_SKIN(2) -- its own single fixed
+        // type, unrelated to the sidecar -- so a sidecar row that happens to target TextureType=2
+        // is already HARDCODED and invisible to it by the time it runs: the CSV value wins instead
+        // of being silently pre-empted by the base Texture column, which is what the old (reverse)
+        // ordering did to any such row. WEAPON_BLADE(3) is never touched by
+        // PatchReplaceableTextureTypes at all -- an unclaimed WEAPON_BLADE record stays exactly
+        // that unless a sidecar TextureType=3 row claims it, so a missing sidecar row for a
+        // weapon-blade slot shows up as a visibly unresolved texture rather than being silently
+        // filled in. This only ever touches modelBytes (the model's own texture-unit table), not
+        // skinBytes, so it no longer needs a skin file to be present at all.
         PatchTargetedMaterialTextures(mdxBytes, materialPatchSpec);
         PatchReplaceableTextureTypes(mdxBytes, texPath);
 
@@ -753,10 +739,12 @@ namespace wxl::scripts::equipextension
         ReadGameFile(rSkin, skinBytes); // skin may be absent for some models; that is OK
 
         // Material-CSV texture-value patching runs BEFORE the base ModelTexture_N bake -- see the
-        // matching comment in VPathPopulate above. A sidecar row explicitly targeting TextureType 2
-        // (OBJECT_SKIN) or 3 (WEAPON_BLADE) claims and HARDCODEs its own texture-unit records first;
-        // PatchReplaceableTextureTypes then only promotes whatever WEAPON_BLADE/OBJECT_SKIN records
-        // are still left, so the CSV value wins instead of being silently pre-empted by texPath.
+        // matching comment in VPathPopulate above. A sidecar row claims and HARDCODEs its own
+        // texture-unit records first, whatever TextureType it declares; PatchReplaceableTextureTypes
+        // then only promotes whatever OBJECT_SKIN(2) records are still left -- its own single fixed
+        // type, unrelated to the sidecar -- so a sidecar row that happens to target TextureType=2
+        // has its CSV value win instead of being silently pre-empted by texPath. WEAPON_BLADE(3) is
+        // never touched here at all; only an explicit sidecar TextureType=3 row can ever set it.
         // This only ever touches modelBytes, not skinBytes, so it no longer needs a skin file.
         if (hasMatSpec)
             PatchTargetedMaterialTextures(mdxBytes, materialPatchSpec);

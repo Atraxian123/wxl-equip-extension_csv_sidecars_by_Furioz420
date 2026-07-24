@@ -90,9 +90,11 @@ namespace wxl::scripts::equipextension
      *
      * @param realMdxPath        real archive path of the .mdx (as ItemDisplayInfo/sidecar would give it)
      * @param texPath            full BLP path to bake into the model's replaceable/hardcoded texture
-     *                           slots (WEAPON_BLADE / OBJECT_SKIN promoted to hardcoded, same as
-     *                           VPathPopulate's PatchReplaceableTextureTypes
-     *                           step) -- pass nullptr/empty to skip this and only apply materialPatchSpec
+     *                           slots (OBJECT_SKIN records only, promoted to hardcoded, same as
+     *                           VPathPopulate's PatchReplaceableTextureTypes step -- WEAPON_BLADE is
+     *                           never touched by this and needs an explicit sidecar TextureType=3
+     *                           row instead) -- pass nullptr/empty to skip this and only apply
+     *                           materialPatchSpec
      * @param materialPatchSpec  batch-scoped material texture patch spec (see BuildMaterialPatchSpec) --
      *                           pass nullptr/empty to skip this and only bake texPath
      * @return true if the override was registered (or was already registered for this path)

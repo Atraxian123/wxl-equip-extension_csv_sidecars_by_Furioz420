@@ -2085,12 +2085,15 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
                           customFolder[0] ? customFolder : nullptr);
 
             // Base ModelTexture_N -- baked directly into the model's own texture-unit table
-            // (WEAPON_BLADE/OBJECT_SKIN promoted to HARDCODED, same as VPathPopulate does for a
-            // freshly-attached armor piece) rather than bound at runtime. Vanilla 3.3.5a only
-            // auto-binds ModelTexture_1/2 natively for Head/Shoulder; for weapons nothing else
-            // does it, which is why an otherwise-correctly-resolved weapon renders with a blank/
-            // white texture. Baking it into the served bytes means the very first load already has
-            // the right texture -- no per-frame render-context matching or BindTexSlot call needed.
+            // (OBJECT_SKIN promoted to HARDCODED, same as VPathPopulate does for a freshly-attached
+            // armor piece) rather than bound at runtime. Vanilla 3.3.5a only auto-binds
+            // ModelTexture_1/2 natively for Head/Shoulder; for weapons nothing else does it, which
+            // is why an otherwise-correctly-resolved weapon renders with a blank/white texture.
+            // Baking it into the served bytes means the very first load already has the right
+            // texture -- no per-frame render-context matching or BindTexSlot call needed.
+            // WEAPON_BLADE records are never touched by this bake -- only an explicit sidecar
+            // TextureType=3 row (see LoadMaterialSidecarFile) can hardcode one; a weapon with an
+            // unclaimed WEAPON_BLADE slot renders blank until that row exists, by design.
             char texPath[264] = {};
             if (texName && *texName)
                 BuildTexPath(texPath, sizeof(texPath), texName, raceCode, genderStr,
@@ -2163,10 +2166,11 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
     // client itself already loads/attaches natively, via a single VPathPopulateGlobal call that can
     // do either or both of:
     //   1. Base ModelTexture_1/2 -- baked directly into the model's own texture-unit table
-    //      (WEAPON_BLADE/OBJECT_SKIN promoted to HARDCODED) the same way VPathPopulate does for a
+    //      (OBJECT_SKIN promoted to HARDCODED) the same way VPathPopulate does for a
     //      freshly-attached armor piece. Vanilla 3.3.5a only auto-binds ModelTexture_1/2 natively for
     //      Head/Shoulder; for weapons nothing else does it, which is why an otherwise-correctly-
-    //      resolved weapon renders with a blank/white texture.
+    //      resolved weapon renders with a blank/white texture. WEAPON_BLADE records are left
+    //      untouched by this bake -- only an explicit sidecar TextureType=3 row can hardcode one.
     //   2. Sidecar material patching (WXLItemDisplayModelMaterials.csv) -- extra layers beyond
     //      ModelTexture_1/2 (glow, tint, etc.).
     // Both are keyed on the model's own real path, not a per-wearer mangled name, so the first
