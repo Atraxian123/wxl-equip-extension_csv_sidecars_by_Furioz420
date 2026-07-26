@@ -253,6 +253,40 @@ namespace wxl::scripts::equipextension
             RealSkinPath(out, outSz, virtualM2Key); // same operation: strip extension, append 00.skin
         }
 
+        // Writes a uint32 as decimal into *q, advancing q. Returns new q. (itemDisplayId is a
+        // full 32-bit value; WriteU16 above tops out at 16 bits so it can't be reused here.)
+        static char* WriteU32Dec(char* q, char* end, uint32_t v) noexcept
+        {
+            char tmp[10]; int len = 0;
+            if (v == 0) { tmp[len++] = '0'; }
+            else { while (v) { tmp[len++] = static_cast<char>('0' + (v % 10)); v /= 10; } }
+            for (int a = 0, b = len - 1; a < b; ++a, --b) { char c = tmp[a]; tmp[a] = tmp[b]; tmp[b] = c; }
+            for (int i = 0; i < len && q < end; ++i) *q++ = tmp[i];
+            return q;
+        }
+
+        // Builds the per-itemDisplayId virtual key for VPathPopulateGlobal: <stem>_<itemDisplayId>.m2
+        // normPath must already be normalized (lowercase, .m2 extension) by NormalizeRealPath.
+        static void BuildGlobalVirtualKey(char* out, size_t outSz, const char* normPath,
+                                          uint32_t itemDisplayId) noexcept
+        {
+            if (!out || outSz == 0) return;
+            char* q   = out;
+            char* end = out + outSz - 1; // reserve one byte for null
+
+            const char* lastDot = nullptr;
+            for (const char* p = normPath; *p; ++p) if (*p == '.') lastDot = p;
+            const char* stemEnd = lastDot ? lastDot : normPath + std::strlen(normPath);
+            for (const char* p = normPath; p < stemEnd && q < end; ) *q++ = *p++;
+
+            if (q < end) *q++ = '_';
+            q = WriteU32Dec(q, end, itemDisplayId);
+
+            for (const char* p = (lastDot ? lastDot : ".m2"); *p && q < end; ) *q++ = *p++;
+
+            *q = '\0';
+        }
+
         static uint16_t ReadU16(const std::vector<uint8_t>& bytes, size_t off) noexcept
         {
             return static_cast<uint16_t>(bytes[off] | (bytes[off + 1] << 8));
@@ -709,22 +743,39 @@ namespace wxl::scripts::equipextension
         g_cmoVPaths.erase(it);
     }
 
-    bool VPathPopulateGlobal(const char* realMdxPath, const char* texPath, const char* materialPatchSpec)
+    bool VPathPopulateGlobal(const char* realMdxPath, uint32_t itemDisplayId,
+                             const char* texPath, const char* materialPatchSpec,
+                             char* outVirtualPath, size_t outVirtualPathSz)
     {
         if (!realMdxPath || !*realMdxPath) return false;
         const bool hasTexPath = texPath && *texPath;
         const bool hasMatSpec = materialPatchSpec && *materialPatchSpec;
         if (!hasTexPath && !hasMatSpec) return false;
 
-        // Normalise to the same lowercase/.m2 form the host uses for real file I/O, and use that
-        // same string as the table key -- VirtualProvide normalises the incoming request the same
-        // way before probing g_globalOverrides, so this is what has to match on the read side too.
+        // Normalise to the same lowercase/.m2 form the host uses for real file I/O -- this is
+        // still what gets read off disk below -- then mangle in itemDisplayId to get the actual
+        // table key. Two different displayIds that resolve to the same underlying model file each
+        // get their own entry instead of colliding on one shared key. VirtualProvide does not do
+        // any un-mangling on the read side; it just normalises the incoming request the same way
+        // and looks it up verbatim, so whatever requests this path must ask for the virtual form,
+        // not the real one -- see the doc comment on this function in VirtualPath.hpp.
         char normPath[264];
         NormalizeRealPath(normPath, sizeof(normPath), realMdxPath);
 
-        // First (texPath, materialPatchSpec) registered for this path wins for the rest of the
-        // session -- see the doc comment on this function in VirtualPath.hpp.
-        if (g_globalOverrides.count(normPath)) return true;
+        char vKey[280];
+        BuildGlobalVirtualKey(vKey, sizeof(vKey), normPath, itemDisplayId);
+
+        if (outVirtualPath && outVirtualPathSz)
+        {
+            size_t n = std::strlen(vKey);
+            if (n >= outVirtualPathSz) n = outVirtualPathSz - 1;
+            std::memcpy(outVirtualPath, vKey, n);
+            outVirtualPath[n] = '\0';
+        }
+
+        // First (texPath, materialPatchSpec) registered for this (path, itemDisplayId) pair wins
+        // for the rest of the session -- see the doc comment on this function in VirtualPath.hpp.
+        if (g_globalOverrides.count(vKey)) return true;
 
         std::vector<uint8_t> mdxBytes;
         if (!ReadGameFile(normPath, mdxBytes))
@@ -754,13 +805,16 @@ namespace wxl::scripts::equipextension
             PatchReplaceableTextureTypes(mdxBytes, texPath);
         }
 
-        VPathLog("  VPathPopulateGlobal: '%s' -> mdx=%zu skin=%zu bytes (tex='%s' spec='%s')",
-                 normPath, mdxBytes.size(), skinBytes.size(),
+        VPathLog("  VPathPopulateGlobal: '%s' (displayId=%u) -> vkey='%s' mdx=%zu skin=%zu bytes (tex='%s' spec='%s')",
+                 normPath, itemDisplayId, vKey, mdxBytes.size(), skinBytes.size(),
                  hasTexPath ? texPath : "", hasMatSpec ? materialPatchSpec : "");
 
-        g_globalOverrides.emplace(normPath, std::move(mdxBytes));
+        char vSkin[280];
+        VirtualSkinPath(vSkin, sizeof(vSkin), vKey);
+
+        g_globalOverrides.emplace(vKey, std::move(mdxBytes));
         if (!skinBytes.empty())
-            g_globalOverrides.emplace(rSkin, std::move(skinBytes));
+            g_globalOverrides.emplace(vSkin, std::move(skinBytes));
         return true;
     }
 }

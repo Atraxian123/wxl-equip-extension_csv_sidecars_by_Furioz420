@@ -71,24 +71,38 @@ namespace wxl::scripts::equipextension
     void VPathEvictCmo(void* cmo);
 
     /**
-     * @brief Registers a texture/material-patched version of a model under its REAL (unmangled)
-     *        archive path, so every future load of that exact path -- from any character, any
+     * @brief Registers a texture/material-patched version of a model under a per-itemDisplayId
+     *        VIRTUAL archive path (real path with "_<itemDisplayId>" inserted before the
+     *        extension), so every future load of that virtual path -- from any character, any
      *        client, any owner -- is transparently served the patched bytes.
      *
      * Unlike VPathPopulate, this is NOT scoped to a cmo and NOT keyed by a mangled "_wxl_" name.
-     * It is intended for cases where a patch should be visually identical for everyone who ever
-     * loads that model, because the patch is a property of the model file itself, not of the
-     * wearer -- e.g. a weapon's base ModelTexture_1/2 (vanilla only auto-binds that natively for
-     * Head/Shoulder; everywhere else, including weapons, something has to bake or bind it) and/or
-     * a weapon's extra glow/emissive layers. There is no per-cmo eviction for these entries: once
-     * registered, the override stays for the life of the process, and the first (texPath,
-     * materialPatchSpec) pair registered for a given path wins for the rest of the session --
-     * later calls for the same path with different arguments are no-ops (see g_globalOverrides).
+     * It IS still keyed by itemDisplayId, though: two different ItemDisplayInfo rows that happen
+     * to point at the same underlying model file (e.g. shared weapon geometry with a
+     * displayId-specific texture/material patch) each get their own distinct virtual path and
+     * therefore their own table entry, rather than colliding on one shared key the way registering
+     * under the bare real path would. The patch itself is still treated as a property of the
+     * model file -- not of the wearer -- for a given displayId; it is not scoped to a cmo, e.g. a
+     * weapon's base ModelTexture_1/2 (vanilla only auto-binds that natively for Head/Shoulder;
+     * everywhere else, including weapons, something has to bake or bind it) and/or a weapon's
+     * extra glow/emissive layers. There is no per-cmo eviction for these entries: once registered,
+     * the override stays for the life of the process, and the first (texPath, materialPatchSpec)
+     * pair registered for a given (path, itemDisplayId) wins for the rest of the session -- later
+     * calls for the same pair with different arguments are no-ops (see g_globalOverrides).
+     *
+     * Because the served bytes now live under a virtual path rather than the model's own real
+     * name, nothing will transparently intercept the native loader's request for the original
+     * path any more -- the caller is responsible for getting that virtual path in front of the
+     * loader instead (e.g. by pointing the resolved ItemDisplayInfo model field at it).
+     * outVirtualPath, if non-null, receives that path so the caller can do so.
      *
      * No geoset filter, no per-batch texture-slot override -- callers that need those should still
      * go through VPathPopulate on a per-attach basis.
      *
      * @param realMdxPath        real archive path of the .mdx (as ItemDisplayInfo/sidecar would give it)
+     * @param itemDisplayId      ItemDisplayInfo display id this patch belongs to; mangled into the
+     *                           virtual path so distinct displayIds sharing a model file don't
+     *                           collide on the same table entry
      * @param texPath            full BLP path to bake into the model's replaceable/hardcoded texture
      *                           slots (OBJECT_SKIN records only, promoted to hardcoded, same as
      *                           VPathPopulate's PatchReplaceableTextureTypes step -- WEAPON_BLADE is
@@ -97,7 +111,12 @@ namespace wxl::scripts::equipextension
      *                           materialPatchSpec
      * @param materialPatchSpec  batch-scoped material texture patch spec (see BuildMaterialPatchSpec) --
      *                           pass nullptr/empty to skip this and only bake texPath
-     * @return true if the override was registered (or was already registered for this path)
+     * @param outVirtualPath     optional destination buffer that receives the virtual path the
+     *                           patched bytes were registered under (e.g. "...\\model_12345.m2")
+     * @param outVirtualPathSz   size in bytes of outVirtualPath
+     * @return true if the override was registered (or was already registered for this path/id pair)
      */
-    bool VPathPopulateGlobal(const char* realMdxPath, const char* texPath, const char* materialPatchSpec);
+    bool VPathPopulateGlobal(const char* realMdxPath, uint32_t itemDisplayId,
+                             const char* texPath, const char* materialPatchSpec,
+                             char* outVirtualPath = nullptr, size_t outVirtualPathSz = 0);
 }

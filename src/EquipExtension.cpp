@@ -26,6 +26,7 @@
 #include "offsets/game/DB2.hpp"
 #include "offsets/game/M2.hpp"
 #include "offsets/game/Unit.hpp"
+#include "runtime/GameHooks.hpp"
 
 #include <windows.h>
 
@@ -155,6 +156,15 @@ namespace wxl::scripts::equipextension
     // from their own item database/SQL dump) instead of depending on that guesswork. Checked first;
     // the raw-memory lookup is only a fallback for entries not listed here.
     static std::unordered_map<uint32_t, uint32_t> g_sidecarItemDisplay;
+
+    // ItemDisplayInfo displayId -> virtual model path per column (0=Model1, 1=Model2), populated by
+    // PatchWeaponModelByDisplayId right after a successful VPathPopulateGlobal registration. Consumed
+    // by EquipExtension::OnItemDisplayLookup (subscribed to GameHooks' OnItemDisplayLookup) to
+    // substitute Model1/Model2 for every future native lookup of that displayId -- see the doc
+    // comment on ItemDisplayLookupArgs in Event.hpp. Process-lifetime, same as g_globalOverrides in
+    // VirtualPath.cpp: once a displayId's column has a virtual path it stays for the session.
+    struct WeaponVPathOverride { std::string vModel[2]; };
+    static std::unordered_map<uint32_t, WeaponVPathOverride> g_weaponVPaths;
 
     // Set to the cmo being processed in RebuildAllModels Phase1. OnM2SkinFinalize uses
     // this to apply the filter during a synchronous load that fires kFinalizeSkin inside
@@ -1995,8 +2005,11 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
         LoadSidecarModels(); // no-op after the first call
 
         alignas(4) uint8_t dispBuf[db2::itemdisplayinfo::kRecordSize] = {};
-        uint32_t ok = Native<db2::itemdisplayinfo::LookupFn>(db2::itemdisplayinfo::kLookup)(
-            reinterpret_cast<void*>(db2::itemdisplayinfo::kStorageObject), nullptr, displayId, dispBuf);
+        // Must call the un-hooked trampoline, not the (now live-detoured) kLookup address directly --
+        // hkItemDisplayLookup's OnItemDisplayLookup subscriber below is what substitutes Model1/Model2
+        // with our virtual paths, and this call needs the TRUE native fields to decide what those
+        // virtual paths should even be. See ItemDisplayInfoLookupNative's doc comment in GameHooks.hpp.
+        uint32_t ok = wxl::runtime::game::ItemDisplayInfoLookupNative(displayId, dispBuf);
         if (!ok)
         {
             EquipLog("  weapon patch: ItemDisplayInfo lookup FAILED (itemEntry=%u displayId=%u)",
@@ -2117,14 +2130,43 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
                 return;
             }
 
-            // VPathPopulateGlobal is a no-op (returns true, doesn't re-register) if this exact path
-            // was already registered by an earlier call -- e.g. PreregisterSidecarWeapons() already
-            // did this at startup, and this is a later reactive call for the same displayId. Cheap
-            // and safe to call from both the eager and reactive paths without tracking which one won.
-            bool registered = VPathPopulateGlobal(modelPath, texPath[0] ? texPath : nullptr,
-                                                   matTexSpec[0] ? matTexSpec : nullptr);
-            EquipLog("  weapon patch: model=%u path='%s' tex='%s' spec='%s' registered=%d",
-                     modelColumn, modelPath, texPath, matTexSpec, registered ? 1 : 0);
+            // VPathPopulateGlobal is a no-op (returns true, doesn't re-register) if this exact
+            // (path, displayId) pair was already registered by an earlier call -- e.g.
+            // PreregisterSidecarWeapons() already did this at startup, and this is a later
+            // reactive call for the same displayId. Cheap and safe to call from both the eager
+            // and reactive paths without tracking which one won. The bytes are now keyed by a
+            // virtual path (modelPath mangled with displayId, returned in vModelPath below) rather
+            // than modelPath itself, so distinct displayIds sharing modelPath no longer clobber
+            // each other's patch -- but nothing will intercept a load of modelPath unmodified any
+            // more; whatever ultimately resolves the weapon's model needs to be pointed at
+            // vModelPath instead.
+            char vModelPath[280] = {};
+            bool registered = VPathPopulateGlobal(modelPath, displayId, texPath[0] ? texPath : nullptr,
+                                                   matTexSpec[0] ? matTexSpec : nullptr,
+                                                   vModelPath, sizeof(vModelPath));
+            EquipLog("  weapon patch: model=%u path='%s' vpath='%s' tex='%s' spec='%s' registered=%d",
+                     modelColumn, modelPath, vModelPath, texPath, matTexSpec, registered ? 1 : 0);
+
+            // Only publish the substitution once the bytes are actually behind vModelPath -- a
+            // failed registration (e.g. ReadGameFile miss) must not redirect ItemDisplayInfo at a
+            // path nothing will ever serve. modelColumn is 0 (Model1) or 1 (Model2), matching
+            // WeaponVPathOverride::vModel's index.
+            //
+            // IMPORTANT: Model1/Model2 for WEAPONS hold a bare filename natively (unlike Head/
+            // Shoulder/etc., whose native fields are already full archive paths) -- the client's
+            // own weapon loader prepends "Item\ObjectComponents\<folder>\" itself before opening
+            // the file. vModelPath is the FULL virtual path (needed as-is for the
+            // VPathPopulateGlobal/g_globalOverrides key, which matches what the client requests
+            // *after* re-adding that prefix), so only the basename goes into the DB row -- writing
+            // the full path here made the client double up the directory and miss the override
+            // entirely (rendered as the default missing-model cube).
+            if (registered && vModelPath[0] && modelColumn < 2)
+            {
+                const char* base = vModelPath;
+                for (const char* p = vModelPath; *p; ++p)
+                    if (*p == '\\' || *p == '/') base = p + 1;
+                g_weaponVPaths[displayId].vModel[modelColumn] = base;
+            }
         };
 
         patchWeaponModel(modelName1, texName1, 0);
@@ -2227,6 +2269,24 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
         // and material-patch features above, neither of which need it.
     }
 
+    // Fires for every successful native ItemDisplayInfo lookup (GameHooks' hkItemDisplayLookup),
+    // including the client's own model loader -- this is what actually gets the client to fetch our
+    // rewritten weapon models instead of the real ones. Substitutes Model1/Model2 in place when
+    // PatchWeaponModelByDisplayId has already registered a virtual path for this displayId/column;
+    // a miss here is the overwhelmingly common case (every non-weapon item, and any weapon slot with
+    // nothing to bake) and costs one hash lookup.
+    void EquipExtension::OnItemDisplayLookup(const ev::ItemDisplayLookupArgs& a)
+    {
+        const auto it = g_weaponVPaths.find(a.displayId);
+        if (it == g_weaponVPaths.end()) return;
+
+        auto* rec = static_cast<uint8_t*>(a.record);
+        if (!it->second.vModel[0].empty())
+            *reinterpret_cast<const char**>(rec + db2::itemdisplayinfo::kOffModel1) = it->second.vModel[0].c_str();
+        if (!it->second.vModel[1].empty())
+            *reinterpret_cast<const char**>(rec + db2::itemdisplayinfo::kOffModel2) = it->second.vModel[1].c_str();
+    }
+
     void EquipExtension::OnItemSlotChange(const ev::ItemSlotChangeArgs& a)
     {
         if (a.modelSlot >= 14) return;
@@ -2251,11 +2311,12 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
             return;
         }
 
-        // Look up the ItemDisplayInfo record.
+        // Look up the ItemDisplayInfo record. Uses the native trampoline, not the live-hooked
+        // kLookup address, for the same reason as PatchWeaponModelByDisplayId above -- this needs
+        // the true native fields, not whatever a weapon-slot override may have substituted for some
+        // other display id.
         alignas(4) uint8_t dispBuf[db2::itemdisplayinfo::kRecordSize] = {};
-        uint32_t ok = Native<db2::itemdisplayinfo::LookupFn>(db2::itemdisplayinfo::kLookup)(
-            reinterpret_cast<void*>(db2::itemdisplayinfo::kStorageObject),
-            nullptr, displayId, dispBuf);
+        uint32_t ok = wxl::runtime::game::ItemDisplayInfoLookupNative(displayId, dispBuf);
         const char* modelName1 = nullptr;
         const char* modelName2 = nullptr;
         const char* texName1   = nullptr;
@@ -3133,6 +3194,7 @@ static void BuildMaterialPatchSpecWeaponFallback(char* out, size_t outSz,
         on<&EquipExtension::OnM2PerFrameUpdate>(ev::Event::OnM2PerFrameUpdate);
         on<&EquipExtension::OnBuildBonePalette>(ev::Event::OnBuildBonePalette);
         on<&EquipExtension::OnWeaponVisualChange>(ev::Event::OnWeaponVisualChange);
+        on<&EquipExtension::OnItemDisplayLookup>(ev::Event::OnItemDisplayLookup);
     }
 
     // Self-registration: file-scope instance binds handlers at DLL load via EventScript ctor.
